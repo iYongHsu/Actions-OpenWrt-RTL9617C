@@ -1,0 +1,109 @@
+#!/bin/sh /etc/rc.common
+#
+# vlmcsd init（procd，无 jail）
+#
+# 为什么不用 procd_add_jail：本机型内核关闭了 CONFIG_SECCOMP / CONFIG_NAMESPACES，
+# ujail 实例在这种内核上无法启动，vlmcsd 会静默不运行。见包内 Makefile 注释。
+#
+# 选项（/etc/config/vlmcsd）：
+#   enabled          是否随开机启动
+#   auto_activate    是否在 dnsmasq 里自动发布 _vlmcs._tcp SRV 记录
+#                    （Windows/Office 靠它自动发现 KMS 服务器）
+#   internet_access  是否开放 WAN 侧 1688/tcp（默认只允许内网）
+#
+
+START=90
+STOP=10
+USE_PROCD=1
+
+NAME="vlmcsd"
+PROG="/usr/bin/vlmcsd"
+INI_FILE="/etc/vlmcsd.ini"
+KMS_PORT="1688"
+SRV_HOST_SECTION="vlmcsd_srv"
+
+reload_dnsmasq() {
+	[ -x /etc/init.d/dnsmasq ] || return 0
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1 || \
+		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+# 维护 dhcp.<section> 这条 srvhost 记录（_vlmcs._tcp）
+# $1 = 1 添加/更新，0 删除
+sync_dns_srv() {
+	local want="$1"
+	local before after hostname domain target
+
+	before="$(uci -q show "dhcp.${SRV_HOST_SECTION}" 2>/dev/null)"
+
+	if [ "$want" = "1" ]; then
+		hostname="$(uci -q get system.@system[0].hostname)"
+		domain="$(uci -q get dhcp.@dnsmasq[0].domain)"
+		[ -n "$hostname" ] || hostname="OpenWrt"
+		target="$hostname"
+		[ -n "$domain" ] && target="${target}.${domain}"
+
+		uci -q set "dhcp.${SRV_HOST_SECTION}=srvhost"
+		uci -q set "dhcp.${SRV_HOST_SECTION}.srv=_vlmcs._tcp"
+		uci -q set "dhcp.${SRV_HOST_SECTION}.target=${target}"
+		uci -q set "dhcp.${SRV_HOST_SECTION}.port=${KMS_PORT}"
+	else
+		uci -q delete "dhcp.${SRV_HOST_SECTION}"
+	fi
+
+	after="$(uci -q show "dhcp.${SRV_HOST_SECTION}" 2>/dev/null)"
+	[ "$before" = "$after" ] && return 0
+
+	uci -q commit dhcp
+	reload_dnsmasq
+}
+
+start_service() {
+	local enabled auto_activate internet_access
+
+	config_load "$NAME"
+	config_get_bool enabled "config" "enabled" 0
+	config_get_bool auto_activate "config" "auto_activate" 1
+	config_get_bool internet_access "config" "internet_access" 0
+
+	if [ "$enabled" -ne 1 ]; then
+		sync_dns_srv 0
+		return 1
+	fi
+
+	[ -x "$PROG" ] || return 1
+
+	sync_dns_srv "$auto_activate"
+
+	procd_open_instance "$NAME"
+	procd_set_param command "$PROG" -D -i "$INI_FILE" -L "0.0.0.0:${KMS_PORT}"
+	procd_set_param file "$INI_FILE"
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+
+	if [ "$internet_access" -eq 1 ]; then
+		procd_open_data
+		json_add_array firewall
+			json_add_object ""
+				json_add_string type rule
+				json_add_string name "Allow-vlmcsd"
+				json_add_string proto "tcp"
+				json_add_string src "*"
+				json_add_string dest_port "$KMS_PORT"
+				json_add_string target "ACCEPT"
+			json_close_object
+		json_close_array
+		procd_close_data
+	fi
+
+	procd_close_instance
+}
+
+stop_service() {
+	sync_dns_srv 0
+}
+
+service_triggers() {
+	procd_add_reload_trigger "$NAME" dhcp system
+}

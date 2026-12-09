@@ -70,7 +70,53 @@
 - **双核 800 MHz PE0/PE1 协处理器卸载**：`rtl9617c-pe-offload` + `luci-app-rtl9617c-pe`（FQ-CoDel / IPSec ESP / SRv6 / IPTV 组播硬件直发 / 闲时自动关钟省电）
 - **智能硬件流控与首包 DPI（v2）**：`luci-app-rtl9617c-qos-v2`（TLS/QUIC SNI 首包识别、8-VoQ 硬件队列、POL2 硬件限速与流量审计；与 v1 `luci-app-rtl9617c-qos` 互斥）
 - **硬件转发与网络基础**：L2/L3 FE 流表卸载（`kmod-nf-flow`、`kmod-nft-offload`、`kmod-nf-conntrack-bridge`、`kmod-nft-tproxy`）、`kmod-wireguard`、`kmod-tcp-bbr`、`kmod-sched-cake`
-- **首页增强**：编译期自动执行 `feeds/rtl9617c/apply-luci-patches.sh`，在 LuCI 首页展示 SoC 温度与 TRNG 硬件熵源
+- **首页增强**：启用 `autocore`，LuCI 首页 Architecture 行显示 SoC 温度（见下方说明）；`feeds/rtl9617c/apply-luci-patches.sh` 在 immortalwrt 源码上会失效，不影响温度。TRNG 硬件熵源由 `luci-app-rtl9617c-pon` 的「CPU Frequency」页面提供
+
+#### SoC 温度显示（首页 Architecture 行）
+
+温度由 `autocore` 包提供，显示在首页 **Architecture** 这一行里：
+
+```
+Architecture    ARMv8 Processor rev 1 x 4 (1000MHz, 47.2°C)
+```
+
+原理（`immortalwrt/luci` 的 `luci-mod-status/.../10_system.js`）：
+
+```js
+_('Architecture'),     cpuinfo.cpuinfo || boardinfo.system,
+```
+
+`cpuinfo` 来自 ubus `luci.getCPUInfo`，其实现是：
+
+```js
+if (!access('/sbin/cpuinfo')) return {};
+... popen('/sbin/cpuinfo') ...
+```
+
+所以要让温度出现，需要两样东西同时到位，**都由 `autocore` 提供**：
+
+| 文件 | 作用 | 安装条件 |
+|---|---|---|
+| `/sbin/cpuinfo` | 输出 `架构 x 核心数 (频率, 温度)` | **无条件**安装 |
+| `luci-mod-status-autocore.json` | 授予 ubus `getCPUInfo` 权限 | 无条件 |
+
+`cpuinfo` 脚本在非 x86 / bcm / ipq 平台走 `*)` 分支，读 `/sys/class/thermal/thermal_zone0/temp`。本机型 `rtl9617c` 目标**只定义一个 thermal zone**（`rtk-taurus.dtsi` 的 `thermal-zones/cpu-thermal`，驱动 `realtek,taurus-thermal`，`CONFIG_REALTEK_TAURUS_THERMAL=y`），所以 `thermal_zone0` 必然就是 `cpu-thermal`，能直接读到温度。
+
+> **注意 `tempinfo` 与 `cpuinfo` 的区别**：同一个包里还有个 `tempinfo`，它才是首页独立 `Temperature` 行的数据源，但它的安装受条件限制：
+>
+> ```make
+> ifneq ($(filter ipq% mediatek% qualcommax%, $(TARGETID)),)
+> 	$(INSTALL_BIN) ./files/tempinfo $(1)/sbin/
+> endif
+> ```
+>
+> 本机型 `TARGETID=rtl9617c/generic` 不匹配，所以不会有 `tempinfo`、也不会有独立的 `Temperature` 行。**但这不影响温度显示** —— 温度已经在 `cpuinfo` 里，只是混在 Architecture 行的括号中。本仓库不需要给它打补丁。
+
+> **原先首页完全没有温度的原因**：`autocore` 根本没被启用，`/sbin/cpuinfo` 与那份 ACL 都不存在，`cpuinfo.cpuinfo` 为空，Architecture 退回 `boardinfo.system`（只有 `arm64`）。
+
+> **`autocore` 只在 `crysister/rtl9617c-immortalwrt` 里**（`package/emortal/autocore`）。若切到 `lyq1996/rtl9617c-openwrt`，该包不存在，`diy-part1.sh` 会打 `::warning::` 跳过（不中断构建），首页 Architecture 行也就没有温度。
+
+> **关于 `apply-luci-patches.sh`**：它打的 `100-rtl9617c-system-status.patch` 只适用于**官方 `openwrt/luci`** 的旧版 `10_system.js`。而本仓库的 `crysister/rtl9617c-immortalwrt` 源码用的是 `immortalwrt/luci`，其 `10_system.js` 本身已内置温度显示（`callTempInfo`），结构完全不同，补丁必然 `patch does not apply`。workflow 里是 `./feeds/rtl9617c/apply-luci-patches.sh || true`，失败会被吞掉、不影响构建。温度显示不依赖它。
 
 ### 2. 附加插件组合
 
@@ -81,8 +127,44 @@
 | `luci-app-homeproxy` | `sing-box-tiny`、`firewall4`、`kmod-nft-tproxy`、`ucode-mod-digest` | `sing-box-tiny` 来自官方 `packages`（精简版，去掉 `libcronet`，保留 QUIC/uTLS/gVisor/Clash API）；由 `diy-part1.sh` 从 `immortalwrt/homeproxy` 拉取界面 |
 | `luci-app-gecoosac` | `gecoosac`、`openssl-util`、`coreutils-timeout` | 由 `diy-part1.sh` 从 `laipeng668/luci-app-gecoosac` 展平拷贝并修正 `LICENSE` 路径 |
 | `luci-app-upnp` | `miniupnpd` | 官方 OpenWrt `luci` / `packages` feed |
+| `luci-app-passwall2` | `xray-core`、`chinadns-ng`、`tcping`、`geoview`、`shadowsocks-rust-sslocal`、`shadowsocksr-libev-ssr-{local,redir}`、`simple-obfs-client`、`v2ray-plugin`、`v2ray-geo{ip,site}`、`haproxy` | 界面来自 `Openwrt-Passwall/openwrt-passwall2`，内核来自 `xiaorouji/openwrt-passwall-packages`，均由 `diy-part1.sh` 拉取到 `package/custom`。其中 `sing-box` / `smartdns` / `microsocks` / `xray-core` / `v2ray-geodata` 五个子包**改用官方 feed 版**（见下方说明） |
+| `luci-app-wechatpush` | `curl`、`jq`、`bash`、`iputils-arping`、`luci-lua-runtime` | 由 `diy-part1.sh` 从 `tty228/luci-app-wechatpush` 拉取 |
+| `luci-app-ddns` | `ddns-scripts`、`ddns-scripts-services`、`ddns-scripts-dnspod`、`ddns-scripts-dnspod-v3`、`ddns-scripts-dnspod-com` | 前四个来自官方 `luci` / `packages` feed；`dnspod.com` 扩展官方缺失，随仓库自带于 `packages/ddns-scripts-dnspod-com` |
+| `luci-app-vlmcsd` | `vlmcsd` | `vlmcsd` 随仓库自带于 `packages/vlmcsd`（官方 feed 无此包）；界面由 `diy-part1.sh` 从 `immortalwrt/luci` 稀疏拉取 |
 
-> 若将 `source` 切换为 `crysister/rtl9617c-immortalwrt`（其 feeds 自带 `immortalwrt/luci`），`diy-part1.sh` 会自动检测并跳过重复克隆 `luci-app-homeproxy` 与 `luci-app-zerotier`，避免重名包冲突。
+> 若将 `source` 切换为 `crysister/rtl9617c-immortalwrt`（其 feeds 自带 `immortalwrt/luci`），`diy-part1.sh` 会自动检测并跳过重复克隆 `luci-app-homeproxy`、`luci-app-zerotier` 与 `luci-app-vlmcsd`，避免重名包冲突。
+
+#### 代理方案：homeproxy 与 passwall2 并存
+
+两套代理方案同时编入，互不干扰，可在 LuCI 里按需启用其中一套：
+
+- **homeproxy** 走 `sing-box-tiny`；**passwall2** 走 `xray-core`。
+- passwall2 的内核只选 **Xray**，**不选** `Basic_Core_SingBox` / `Basic_Core_All`。原因：`sing-box-tiny` 声明了 `CONFLICTS:=sing-box`，同时选完整版 `sing-box` 会让其中一个被 `defconfig` 静默剔除。
+- passwall2 的透明代理只开 **Nftables** 那套（本机型默认 `firewall4`）；`Iptables_Transparent_Proxy` 依赖 `iptables-zz-legacy`，与已选的 `iptables-nft` 冲突，故关闭。
+
+> **关于 `sing-box` 的坑（2026-12-08 实际踩过）**
+>
+> `openwrt-passwall-packages` 里也有一个 `sing-box` 目录，与官方 `packages` feed 的 `net/sing-box` **目录同名**。`include/scan.awk` 遇到同名时会把本地那份标记为 override 但仍参与扫描，而 `scripts/feeds` 又拒绝用本地版覆盖 feed 版（日志里 `Not overriding core package 'sing-box'`）。两者叠加的结果是 kconfig 里 `Package/sing-box` 取自**本地那份**——它只有完整版、没有 tiny 变体，于是 `sing-box-tiny` 符号凭空消失，`defconfig` 静默剔除它，而 `+sing-box` 依赖反而点亮了完整版。
+>
+> 表现为「校验关键包」同时报 `sing-box 不应启用` 与 `sing-box-tiny 没有生效`。**修复方式**：`diy-part1.sh` 克隆后直接删掉 5 个与 feed 同名的子目录（`sing-box`、`smartdns`、`microsocks`、`xray-core`、`v2ray-geodata`），全部改用官方 feed 版。其中 `xray-core` 与 `v2ray-geodata` 的 feed 版与 passwall 版版本一致、包名一致（`v2ray-geodata` 同样提供 `v2ray-geoip` / `v2ray-geosite`），不影响 passwall2 功能。
+
+#### DDNS：dnspod 三套脚本
+
+`ddns-scripts` 装上后，DDNS 服务的 provider 下拉里会同时出现三个 dnspod 选项：
+
+| provider | 对应包 | API 与认证方式 |
+|---|---|---|
+| `dnspod.cn` | `ddns-scripts-dnspod`（官方 feed） | 国内站 `dnsapi.cn` v2，`login_token`（ID,Token） |
+| `dnspod.cn-v3` | `ddns-scripts-dnspod-v3`（官方 feed） | 腾讯云 API v3，`SecretId`/`SecretKey` + HMAC-SHA256 签名（需 `openssl-util`） |
+| `dnspod.com` | `ddns-scripts-dnspod-com`（本仓库自带） | 国际站 `api.dnspod.com`，`login_token` |
+
+> 三个 provider 的服务定义（`.json`）分别由 `ddns-scripts-services` 与 `ddns-scripts-dnspod-com` 提供，两个包都必须装，否则下拉里选不到。
+
+#### KMS：vlmcsd
+
+- `vlmcsd` 随仓库自带于 `packages/vlmcsd`（上游 `Wind4/vlmcsd` svn1113），默认 `enabled=0`，装好但不自启。
+- 在 LuCI「服务 → Kms 服务器」里打开开关即可，客户端（Windows / Office）会自动通过 DNS `_vlmcs._tcp` SRV 记录发现它。
+- **实现细节**：本机型内核关闭了 `CONFIG_SECCOMP` / `CONFIG_NAMESPACES`（见 `target/linux/generic/config-6.18`），`procd_add_jail` 在这种内核上无法启动实例。因此自带版 init 使用普通 procd 实例；若切到自带 `net/vlmcsd` 的 immortalwrt 源码，`diy-part2.sh` 会自动去掉 feed 版 init 里的 `procd_add_jail`。
 
 ### 3. IPTV 与组播说明
 
@@ -103,8 +185,10 @@
 | `.github/required-packages.txt` | `defconfig` 后的必选包与禁装包（`!` 前缀）硬校验清单 |
 | `configs/rtl9617c.config` | RTL9617C 基准配置（公共套件 + 中文 LuCI + 附加插件组合） |
 | `configs/release.config` | 额外网络增强包（BBR / CAKE / flow offload / WireGuard / tproxy / UPnP 等），自动叠加 |
-| `diy-part1.sh` | feeds update 前拉取 `homeproxy` / `luci-app-zerotier` / `gecoosac` 到 `package/custom` |
-| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai` 并校验 `files/www/iptv.m3u8` |
+| `diy-part1.sh` | feeds update 前拉取 `homeproxy` / `luci-app-zerotier` / `gecoosac` / `passwall2` / `wechatpush` / `luci-app-vlmcsd` 到 `package/custom`，并拷入仓库自带的 `vlmcsd` 与 `ddns-scripts-dnspod-com` |
+| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`、校验 `files/www/iptv.m3u8` 与 autocore 温度补丁，并对 `vlmcsd`/`dnspod.com` 做去重与去 `procd_add_jail` |
+| `packages/vlmcsd/` | 仓库自带的 `vlmcsd` 包（KMS 激活服务），init 已按本机型内核去掉 ujail |
+| `packages/ddns-scripts-dnspod-com/` | 仓库自带的 dnspod.com DDNS 更新脚本（官方 feed 缺） |
 | `files/www/iptv.m3u8` | 自定义 IPTV 直播列表，打包至固件 `/www/iptv.m3u8` |
 | `.config` | 与 `configs/rtl9617c.config` 同步的兜底配置 |
 

@@ -34,6 +34,73 @@ gecoosac
 openssl-util
 coreutils-timeout
 
+# ---------------------------------------------------------------
+# passwall2（界面 + Xray 内核）
+# 只校验 Xray 路线：SingBox 路线会和 homeproxy 用的 sing-box-tiny 抢
+# 同一个包名（sing-box-tiny 声明 CONFLICTS:=sing-box），因此明确不启用。
+# ---------------------------------------------------------------
+luci-app-passwall2
+xray-core
+chinadns-ng
+tcping
+geoview
+v2ray-geoip
+v2ray-geosite
+shadowsocks-rust-sslocal
+shadowsocksr-libev-ssr-local
+shadowsocksr-libev-ssr-redir
+simple-obfs-client
+v2ray-plugin
+haproxy
+dnsmasq_full_nftset
+kmod-nft-nat
+luci-i18n-passwall2-zh-cn
+
+# 防撞车：passwall2 不能同时启用完整版 sing-box
+!luci-app-passwall2_Basic_Core_SingBox
+!luci-app-passwall2_Basic_Core_All
+
+# ---------------------------------------------------------------
+# wechatpush（三个可选功能默认关闭，依赖不拉进固件）
+# ---------------------------------------------------------------
+luci-app-wechatpush
+luci-i18n-wechatpush-zh-cn
+!luci-app-wechatpush_Enable_Traffic_Monitoring
+
+# ---------------------------------------------------------------
+# DDNS + dnspod 三套脚本
+# ddns-scripts-services 必须装：dnspod.cn / dnspod.cn-v3 的 provider
+# 定义（.json）都在这个包里，缺了界面里选不到服务。
+# ---------------------------------------------------------------
+ddns-scripts
+ddns-scripts-services
+luci-app-ddns
+luci-i18n-ddns-zh-cn
+ddns-scripts-dnspod
+ddns-scripts-dnspod-v3
+ddns-scripts-dnspod-com
+wget-ssl
+
+# ---------------------------------------------------------------
+# vlmcsd（KMS 激活服务）
+# ---------------------------------------------------------------
+vlmcsd
+luci-app-vlmcsd
+luci-i18n-vlmcsd-zh-cn
+
+# ---------------------------------------------------------------
+# autocore：LuCI 首页 Architecture 行的 SoC 温度（/sbin/cpuinfo）
+# autocore 无条件安装 cpuinfo，本机型走 `*)` 分支读 thermal_zone0/temp；
+# 另带 luci-mod-status-autocore.json 授予 ubus getCPUInfo 权限。
+# 不启用 autocore 则 Architecture 行没有任何温度。
+#
+# ⚠ 不写在这里：autocore 只存在于 crysister/rtl9617c-immortalwrt，
+#   lyq1996/rtl9617c-openwrt 没有这个包。写进清单会让「校验关键包」
+#   在 lyq1996 源码下直接 exit 1（MISS 非空），把构建卡死。
+#   改为由 workflow 的「校验关键包」步骤动态判断：源码里存在
+#   package/emortal/autocore/Makefile 时才要求 CONFIG_PACKAGE_autocore=y。
+# ---------------------------------------------------------------
+
 # 硬件转发 / 隧道 / BBR 基础链路
 kmod-nf-flow
 kmod-nft-offload

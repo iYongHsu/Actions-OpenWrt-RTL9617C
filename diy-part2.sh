@@ -6,8 +6,11 @@
 #
 #   1) 时区 Asia/Shanghai (CST-8)
 #   2) 校验 files/www/iptv.m3u8 是否被带入（只校验，不生成）
+#   3) 校验 autocore 在位（首页 Architecture 行 SoC 温度）
+#   4) vlmcsd 去重（feed 有就用 feed 版）并去掉 feed 版 init 的 procd_add_jail
+#   5) dnspod.com 去重（feed 有就用 feed 版）
 #
-# 本仓库原则：**除下面这两项，其余全部保持 ponwrt 上游默认**。
+# 本仓库原则：**除下面这几项，其余全部保持 ponwrt 上游默认**。
 #   - 不改默认 LAN 地址（上游 192.168.1.1）
 #   - 不改主机名（上游 OpenWrt）
 #   - 不改主题（ponwrt 用 ImmortalWrt 的 luci feeds，默认已是 argon）
@@ -53,6 +56,121 @@ if [ -f "$IPTV" ]; then
   fi
 else
   echo "::warning::files/www/iptv.m3u8 不存在，固件将不含 IPTV 列表"
+fi
+
+# ---------------------------------------------------------
+# 2b. 校验 autocore 是否在位（LuCI 首页 Architecture 行的 SoC 温度）
+#
+#    首页 10_system.js 里：
+#        _('Architecture'), cpuinfo.cpuinfo || boardinfo.system
+#    温度是 cpuinfo 输出的一部分，形如
+#        ARMv8 Processor rev 1 x 4 (1000MHz, 47.2°C)
+#
+#    这里不修改 autocore，只确认两件事：
+#      1. /sbin/cpuinfo 的源文件在（autocore 无条件安装它，
+#         不像 tempinfo 受 TARGETID 条件限制）
+#      2. autocore 自带的 luci-mod-status-autocore.json 在
+#         （授予 ubus getCPUInfo 权限；luci-mod-status-index 自带 ACL
+#          里没有它，缺了会被 rpcd 拒绝，Architecture 退回 boardinfo.system）
+#
+#    不启用 autocore → 这两样都不存在 → Architecture 行没有任何温度。
+# ---------------------------------------------------------
+AUTOCORE_DIR=""
+for d in package/emortal/autocore package/lean/autocore; do
+  [ -f "$d/Makefile" ] && AUTOCORE_DIR="$d" && break
+done
+
+if [ -n "$AUTOCORE_DIR" ]; then
+  if [ ! -f "$AUTOCORE_DIR/files/cpuinfo" ]; then
+    echo "::error::$AUTOCORE_DIR/files/cpuinfo 缺失，Architecture 行不会有温度"
+    exit 1
+  fi
+  echo "✅ autocore cpuinfo 就绪（Architecture 行将显示 SoC 温度）"
+
+  if [ -f "$AUTOCORE_DIR/files/luci-mod-status-autocore.json" ]; then
+    echo "✅ autocore 自带 ACL（含 getCPUInfo 授权）"
+  else
+    echo "::error::$AUTOCORE_DIR 缺少 luci-mod-status-autocore.json，cpuinfo 会被 ACL 拒绝"
+    exit 1
+  fi
+else
+  echo "::warning::当前源码没有 autocore（lyq1996 源码不含此包），首页 Architecture 行不会有温度"
+fi
+
+# ---------------------------------------------------------
+# 3. vlmcsd：避免同名包重复定义 + 去掉 feed 版 init 的 procd_add_jail
+#
+#    diy-part1.sh 把自带版 vlmcsd 放在 packages/custom/vlmcsd-local（目录名
+#    特意与 feed 里的 vlmcsd 不同，避免被 include/scan.awk 按目录名去重掉）。
+#    但如果当前源码的 packages feed 自带 net/vlmcsd，就会出现**两个源目录
+#    都提供包名 vlmcsd** 的情况 —— scripts/package-metadata.pl 会把两个源
+#    都写进 package-y，两边都编、都装 vlmcsd，最后谁覆盖谁不确定。
+#
+#    所以这里在 feeds install 之后做判定：
+#      · feed 有 vlmcsd → 删掉本地 vlmcsd-local，用 feed 版（并去 jail）
+#      · feed 没有      → 保留本地 vlmcsd-local（自带版，init 本来就没有 jail）
+#
+#    为什么要去 jail：本机型 generic 内核配置里 CONFIG_SECCOMP /
+#    CONFIG_NAMESPACES 都是关闭的（target/linux/generic/config-6.18），
+#    ujail 在这种内核上无法启动实例 → vlmcsd 静默不运行。
+#    本步骤在 feeds install 之后执行，能看到 feeds/ 内容；幂等。
+# ---------------------------------------------------------
+VLM_LOCAL="package/custom/vlmcsd-local"
+VLM_FEED=""
+if [ -d feeds ]; then
+  for d in feeds/*/net/vlmcsd feeds/*/utils/vlmcsd; do
+    [ -f "$d/Makefile" ] && VLM_FEED="$d" && break
+  done
+fi
+
+if [ -n "$VLM_FEED" ]; then
+  echo "ℹ️ feed 自带 vlmcsd（$VLM_FEED），移除本地副本以避免同名包重复定义"
+  rm -rf "$VLM_LOCAL"
+
+  init="$VLM_FEED/files/vlmcsd.init"
+  if [ -f "$init" ] && grep -vE '^[[:space:]]*#' "$init" | grep -q 'procd_add_jail'; then
+    sed -i -E '/procd_add_jail(_mount)?[[:space:]]/d' "$init"
+    if grep -vE '^[[:space:]]*#' "$init" | grep -q 'procd_add_jail'; then
+      echo "::error::$init 的 procd_add_jail 没能删干净，vlmcsd 会起不来"
+      exit 1
+    fi
+    echo "✅ 已移除 $init 的 procd_add_jail（本机型内核无 SECCOMP/NAMESPACES）"
+  fi
+elif [ -d "$VLM_LOCAL" ]; then
+  echo "ℹ️ feed 无 vlmcsd，使用本地副本 $VLM_LOCAL"
+  if grep -vE '^[[:space:]]*#' "$VLM_LOCAL/files/vlmcsd.init" | grep -q 'procd_add_jail'; then
+    echo "::error::$VLM_LOCAL/files/vlmcsd.init 含 procd_add_jail，本机型内核不支持 ujail"
+    exit 1
+  fi
+else
+  echo "::warning::既没有 feed 版也没有本地版 vlmcsd，config 里的 =y 会被 defconfig 剔除"
+fi
+
+# ---------------------------------------------------------
+# 4. dnspod.com：避免同名包重复定义
+#
+#    diy-part1.sh 把自带的 dnspod.com 脚本放在
+#    packages/custom/ddns-scripts-dnspod-com-local，但它的 PKG_NAME 是
+#    ddns-scripts-dnspod-com —— 与 immortalwrt/packages 的
+#    net/ddns-scripts_dnspod **包名完全相同**（只是目录名不同）。
+#
+#    在 crysister/rtl9617c-immortalwrt 源码下两个源都会进扫描列表，
+#    同时提供 Package/ddns-scripts-dnspod-com → 重复定义、互相覆盖。
+#    所以这里在 feeds install 之后判定：feed 有就用 feed 的，删掉本地副本。
+# ---------------------------------------------------------
+DNS_LOCAL="package/custom/ddns-scripts-dnspod-com-local"
+DNS_FEED=""
+if [ -d feeds ]; then
+  for d in feeds/*/net/ddns-scripts_dnspod feeds/*/net/ddns-scripts-dnspod-com; do
+    [ -f "$d/Makefile" ] && DNS_FEED="$d" && break
+  done
+fi
+
+if [ -n "$DNS_FEED" ]; then
+  echo "ℹ️ feed 自带 dnspod.com 脚本（$DNS_FEED），移除本地副本以避免同名包重复定义"
+  rm -rf "$DNS_LOCAL"
+elif [ -d "$DNS_LOCAL" ]; then
+  echo "ℹ️ feed 无 dnspod.com 脚本，使用本地副本 $DNS_LOCAL"
 fi
 
 echo "=========================================="

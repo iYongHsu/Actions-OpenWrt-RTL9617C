@@ -11,6 +11,16 @@
 #     - luci-app-zerotier（官方 OpenWrt luci 缺此包，从 immortalwrt/luci 稀疏拉取）+ zerotier（官方 packages feed）
 #     - luci-app-homeproxy（官方 OpenWrt luci 缺此包，从 immortalwrt/homeproxy 拉取）+ sing-box（官方 packages feed）
 #     - gecoosac + luci-app-gecoosac（laipeng668/luci-app-gecoosac）
+#     - luci-app-passwall2 + xray-core（Openwrt-Passwall/openwrt-passwall2 + xiaorouji/openwrt-passwall-packages）
+#     - luci-app-wechatpush（tty228/luci-app-wechatpush，微信/PushPlus/Telegram 推送）
+#     - ddns-scripts + luci-app-ddns（官方 feeds）+ dnspod 三套更新脚本
+#       （dnspod.cn / dnspod.cn-v3 官方 feed 自带，dnspod.com 由本仓库 packages/ 自带）
+#     - vlmcsd + luci-app-vlmcsd（KMS 激活服务；vlmcsd 由本仓库 packages/ 自带，界面来自 immortalwrt/luci）
+#
+# ⚠ 目录名不能和任何在用 feed 里的包目录重名：
+#   include/scan.awk 会把「与 feed 同名的本地包」从扫描列表里删掉，
+#   结果是本地包被静默丢弃、改用 feed 版本。所以下面每个 clone 都用了
+#   独一无二的目录名，并在末尾做了存在性校验。
 #
 
 set -o pipefail
@@ -130,7 +140,12 @@ ADD_GECOOSAC=true       # gecoosac + luci-app-gecoosac：集客 AC 控制器（J
 ADD_HOMEPROXY=true      # luci-app-homeproxy（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
 ADD_ZEROTIER_LUCI=true  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
 
-ADD_PASSWALL2=false     # luci-app-passwall2
+ADD_PASSWALL2=true      # luci-app-passwall2 + xray-core + 全套内核（替代 homeproxy 之外的另一套代理方案）
+ADD_WECHATPUSH=true     # luci-app-wechatpush：微信 / PushPlus / Telegram / WxPusher 推送
+ADD_DDNS_DNSPOD=true    # luci-app-ddns + ddns-scripts + dnspod 三套脚本（dnspod.cn / v3 / dnspod.com）
+ADD_VLMCSD=true         # vlmcsd + luci-app-vlmcsd：KMS 激活服务（Windows / Office）
+ADD_AUTOCORE=true       # autocore：LuCI 首页 Architecture 行显示 SoC 温度（/sbin/cpuinfo）
+
 ADD_OPENCLASH=false     # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
 ADD_MOSDNS=false        # luci-app-mosdns
 ADD_LUCKY=false         # luci-app-lucky（DDNS + socat）
@@ -193,14 +208,6 @@ if [ "$ADD_ZEROTIER_LUCI" = "true" ]; then
 fi
 
 # ---------------------------------------------------------
-# passwall2
-# ---------------------------------------------------------
-if [ "$ADD_PASSWALL2" = "true" ]; then
-  clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$PKG_DIR/openwrt-passwall2" main
-  clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main
-fi
-
-# ---------------------------------------------------------
 # openclash
 # ---------------------------------------------------------
 if [ "$ADD_OPENCLASH" = "true" ]; then
@@ -233,6 +240,200 @@ fi
 # --- lucky ---
 if [ "$ADD_LUCKY" = "true" ]; then
   clone https://github.com/sirpdboy/luci-app-lucky "$PKG_DIR/luci-app-lucky" main
+fi
+
+# ---------------------------------------------------------
+# passwall2（luci-app-passwall2 + 全部代理内核）
+#
+# 两个仓库分工：
+#   Openwrt-Passwall/openwrt-passwall2   → 只有 luci-app-passwall2（界面 + 脚本）
+#   xiaorouji/openwrt-passwall-packages  → 它依赖的内核包（xray-core / chinadns-ng /
+#                                          tcping / geoview / shadowsocks-rust …）
+#
+# ⚠ 必须删掉与官方 feed 目录同名的子包（2026-12-08 实测踩坑）：
+#
+#   include/scan.awk 对「本地目录名 == feed 目录名」的包会做两件事：
+#     1) 把它写进 OVERRIDELIST（标记 override），**仍然参与扫描**
+#     2) 同时在 FEEDS 里保留 feed 那份
+#   而 scripts/feeds 安装时会打 "WARNING: Not overriding core package 'sing-box';
+#   use -f to force" —— 即**拒绝**用本地版覆盖 feed 版。
+#
+#   两者叠加的后果是：kconfig 里 Package/sing-box 的最终定义取自**本地那份**
+#   （passwall-packages 的 sing-box 只有完整版，没有 tiny 变体），
+#   而 feed 那份的 sing-box-tiny 符号就此消失。表现为：
+#     - CONFIG_PACKAGE_sing-box 被 passwall 的 +sing-box 依赖点亮 → 启用
+#     - CONFIG_PACKAGE_sing-box-tiny 符号不存在 → 被 defconfig 静默剔除
+#   于是「校验关键包」同时报 sing-box 不该启用、sing-box-tiny 没生效。
+#
+#   所以这里把 5 个与官方 feed 同名的目录**直接删掉**，只用 feed 版：
+#     sing-box        → feed 版带 tiny 变体，homeproxy 要用
+#     smartdns        → feed 版，passwall 只是可选依赖
+#     microsocks      → feed 版
+#     xray-core       → feed 版与 passwall 版同为 26.11.9，包名一致
+#     v2ray-geodata   → feed 版同样提供 v2ray-geoip / v2ray-geosite
+#   其余（chinadns-ng / tcping / geoview / shadowsocks-rust / shadowsocksr-libev /
+#   simple-obfs / v2ray-plugin / dns2socks / ipt2socks / naiveproxy / shadow-tls /
+#   hysteria / xray-plugin）feed 没有，保留本地版。
+# ---------------------------------------------------------
+if [ "$ADD_PASSWALL2" = "true" ]; then
+  if ! clone https://github.com/Openwrt-Passwall/openwrt-passwall2.git \
+             "$PKG_DIR/openwrt-passwall2" main; then
+    echo "::error::openwrt-passwall2 拉取失败"
+    exit 1
+  fi
+  if [ ! -f "$PKG_DIR/openwrt-passwall2/luci-app-passwall2/Makefile" ]; then
+    echo "::error::$PKG_DIR/openwrt-passwall2/luci-app-passwall2/Makefile 不存在，上游结构可能变了"
+    exit 1
+  fi
+  rm -rf "$PKG_DIR/openwrt-passwall2/.git"
+  echo "✅ 已就绪: luci-app-passwall2"
+
+  if ! clone https://github.com/xiaorouji/openwrt-passwall-packages.git \
+             "$PKG_DIR/openwrt-passwall-packages" main; then
+    echo "::error::openwrt-passwall-packages 拉取失败"
+    exit 1
+  fi
+  rm -rf "$PKG_DIR/openwrt-passwall-packages/.git"
+
+  # 删掉与官方 feed 同名的子包，避免 override 标记与 feed 版并存导致符号丢失
+  for d in sing-box smartdns microsocks xray-core v2ray-geodata; do
+    if [ -d "$PKG_DIR/openwrt-passwall-packages/$d" ]; then
+      rm -rf "$PKG_DIR/openwrt-passwall-packages/$d"
+      echo "   ↩ 已移除 passwall 版 $d（改用官方 feed 版）"
+    fi
+  done
+
+  echo "✅ 已就绪: openwrt-passwall-packages（$(find "$PKG_DIR/openwrt-passwall-packages" -mindepth 2 -maxdepth 2 -name Makefile | wc -l) 个内核包）"
+fi
+
+# ---------------------------------------------------------
+# luci-app-wechatpush（tty228：微信 / PushPlus / Telegram / WxPusher 推送）
+#
+# 依赖 +iputils-arping +curl +jq +bash +luci-lua-runtime，全部在官方 feeds 里。
+# 三个可选功能（流量统计 / 磁盘信息 / 主机信息）默认关闭，它们各自需要的
+# wrtbwmon / lsblk / smartmontools / openssh 不写进 config，因此不会被拉起。
+#
+# ⚠ 目录名必须叫 luci-app-wechatpush-tty228，不能叫 luci-app-wechatpush：
+#   上游 feeds.conf.default 里的 kenzok8 feed 也有个目录叫 luci-app-wechatpush
+#   （但它 PKG_NAME 是 luci-app-serverchan，是个完全不同的包）。
+#   include/scan.awk 按**目录名**去重，同名会让本地包被静默丢弃，
+#   结果 luci-app-wechatpush 根本没编出来。改目录名后不冲突，
+#   再用 LUCI_NAME 把包名/中文包名固定回 luci-app-wechatpush。
+# ---------------------------------------------------------
+if [ "$ADD_WECHATPUSH" = "true" ]; then
+  WP_DIR="$PKG_DIR/luci-app-wechatpush-tty228"
+  if ! clone https://github.com/tty228/luci-app-wechatpush.git "$WP_DIR" master; then
+    echo "::error::luci-app-wechatpush 拉取失败"
+    exit 1
+  fi
+  if [ ! -f "$WP_DIR/Makefile" ]; then
+    echo "::error::$WP_DIR/Makefile 不存在，上游结构可能变了"
+    exit 1
+  fi
+  rm -rf "$WP_DIR/.git"
+
+  # 把包名与 LuCI 名钉死，避免随目录名漂移
+  # （LUCI_NAME 决定 i18n 包名 luci-i18n-<basename>-zh-cn）
+  if ! grep -q '^LUCI_NAME:=' "$WP_DIR/Makefile"; then
+    sed -i 's|^include \$(TOPDIR)/rules.mk$|include $(TOPDIR)/rules.mk\n\nLUCI_NAME:=luci-app-wechatpush|' \
+      "$WP_DIR/Makefile"
+  fi
+  if ! grep -q '^PKG_NAME:=luci-app-wechatpush$' "$WP_DIR/Makefile" \
+     || ! grep -q '^LUCI_NAME:=luci-app-wechatpush$' "$WP_DIR/Makefile"; then
+    echo "::error::luci-app-wechatpush Makefile 的 PKG_NAME / LUCI_NAME 未能固定为 luci-app-wechatpush"
+    grep -nE '^(PKG_NAME|LUCI_NAME)' "$WP_DIR/Makefile" | sed 's/^/::error::  /'
+    exit 1
+  fi
+  echo "✅ 已就绪: luci-app-wechatpush（目录 $WP_DIR，包名已固定）"
+fi
+
+# ---------------------------------------------------------
+# DDNS + dnspod 三套更新脚本
+#
+# 基础包 ddns-scripts / ddns-scripts-services 与官方 dnspod 扩展
+# （ddns-scripts-dnspod = dnspod.cn v2 API、ddns-scripts-dnspod-v3 = 腾讯云 v3 API）
+# 都在官方 packages feed 里，不需要克隆，只要在 config 里选上。
+#
+# 官方 feed 缺的是 dnspod.com（国际站 API），由本仓库自带
+# packages/ddns-scripts-dnspod-com 拷进去（脚本源自 immortalwrt/packages
+# net/ddns-scripts_dnspod，GPLv2）。
+# ---------------------------------------------------------
+if [ "$ADD_DDNS_DNSPOD" = "true" ]; then
+  DNSPOD_SRC="${GITHUB_WORKSPACE:-$PWD}/packages/ddns-scripts-dnspod-com"
+  if [ ! -f "$DNSPOD_SRC/Makefile" ]; then
+    echo "::error::$DNSPOD_SRC/Makefile 不存在（仓库自带的 dnspod.com 脚本缺失）"
+    exit 1
+  fi
+  # ⚠ 目录名用 ddns-scripts-dnspod-com-local，不能用 ddns-scripts-dnspod-com：
+  #   本包与 immortalwrt/packages 的 net/ddns-scripts_dnspod **包名相同**
+  #   （那边 PKG_NAME 也是 ddns-scripts-dnspod-com，只是目录名不同）。
+  #   在 crysister/rtl9617c-immortalwrt 源码下两者都会进扫描列表，
+  #   同时提供 Package/ddns-scripts-dnspod-com 会重复定义、互相覆盖。
+  #   用不同目录名 + diy-part2.sh 里的去重判断解决（feed 有就用 feed 的）。
+  rm -rf "$PKG_DIR/ddns-scripts-dnspod-com-local"
+  cp -r "$DNSPOD_SRC" "$PKG_DIR/ddns-scripts-dnspod-com-local"
+  chmod +x "$PKG_DIR/ddns-scripts-dnspod-com-local"/files/update_dnspod_com.sh
+  echo "✅ 已就绪: ddns-scripts-dnspod-com-local（dnspod.com 更新脚本）"
+fi
+
+# ---------------------------------------------------------
+# vlmcsd（KMS 激活服务）+ luci-app-vlmcsd（界面）
+#
+# vlmcsd 本体：本仓库自带 packages/vlmcsd（上游 Wind4/vlmcsd svn1113）。
+#   为什么自带：官方 openwrt packages feed 没有这个包，必须本地提供。
+#   自带版本的 init 是普通 procd 实例，**不用 procd_add_jail** ——
+#   本机型 generic 内核配置里 CONFIG_SECCOMP / CONFIG_NAMESPACES 都是关闭的
+#   （target/linux/generic/config-6.18），ujail 在这种内核上起不来实例，
+#   带 jail 的 init 会让 vlmcsd 静默不启动。
+#
+# ⚠ 目录名必须叫 vlmcsd-local，不能叫 vlmcsd：
+#   若源码是 crysister/rtl9617c-immortalwrt，其 packages feed 自带
+#   net/vlmcsd，include/scan.awk 按目录名去重 → 本地包被静默丢弃、
+#   改用 feed 版（带 procd_add_jail，本机型内核上起不来）。
+#   改目录名后两个包都能被扫描到，由 Kconfig 二选一（见 diy-part2.sh 的说明）。
+#   由于两个源都会提供包名 vlmcsd，diy-part2.sh 会把 feed 版 init 的
+#   procd_add_jail 去掉，保证无论哪个胜出都能正常启动。
+# ---------------------------------------------------------
+if [ "$ADD_VLMCSD" = "true" ]; then
+  VLMCSD_SRC="${GITHUB_WORKSPACE:-$PWD}/packages/vlmcsd"
+  if [ ! -f "$VLMCSD_SRC/Makefile" ]; then
+    echo "::error::$VLMCSD_SRC/Makefile 不存在（仓库自带的 vlmcsd 缺失）"
+    exit 1
+  fi
+  rm -rf "$PKG_DIR/vlmcsd-local"
+  cp -r "$VLMCSD_SRC" "$PKG_DIR/vlmcsd-local"
+  chmod +x "$PKG_DIR/vlmcsd-local"/files/vlmcsd.init
+  echo "✅ 已就绪: vlmcsd（自带版本，目录 vlmcsd-local，init 无 ujail）"
+
+  # 界面：官方 openwrt luci feed 没有 luci-app-vlmcsd，从 immortalwrt/luci 稀疏拉取。
+  # 用 JS 版（htdocs/luci-static/resources/view），不依赖 luci-compat 的 CBI。
+  # 同理避开目录名 luci-app-vlmcsd：immortalwrt/luci 里有同名目录，
+  # 但那种情况 USES_IMMORTAL_LUCI=true，本分支不会执行。
+  if [ "$USES_IMMORTAL_LUCI" = "true" ]; then
+    echo "⏭️ 跳过 clone luci-app-vlmcsd（immortalwrt/luci feed 已自带）"
+  else
+    VM_TMP="$(mktemp -d)/immortal-luci-vlmcsd"
+    echo "--- sparse clone immortalwrt/luci applications/luci-app-vlmcsd ---"
+    if git clone --depth 1 --filter=blob:none --sparse -b master \
+         https://github.com/immortalwrt/luci "$VM_TMP" 2>&1 | tail -3 \
+       && git -C "$VM_TMP" sparse-checkout set applications/luci-app-vlmcsd \
+       && [ -f "$VM_TMP/applications/luci-app-vlmcsd/Makefile" ]; then
+      rm -rf "$PKG_DIR/luci-app-vlmcsd"
+      cp -r "$VM_TMP/applications/luci-app-vlmcsd" "$PKG_DIR/luci-app-vlmcsd"
+      sed -i 's|include \.\./\.\./luci\.mk|include $(TOPDIR)/feeds/luci/luci.mk|' \
+        "$PKG_DIR/luci-app-vlmcsd/Makefile"
+      if grep -q '\.\./\.\./luci\.mk' "$PKG_DIR/luci-app-vlmcsd/Makefile"; then
+        echo "::error::luci-app-vlmcsd Makefile 里的 ../../luci.mk 替换失败"
+        exit 1
+      fi
+      echo "✅ 已就绪: luci-app-vlmcsd（luci.mk 路径已修正）"
+    else
+      echo "::error::luci-app-vlmcsd 拉取失败"
+      rm -rf "$VM_TMP"
+      exit 1
+    fi
+    rm -rf "$VM_TMP"
+  fi
 fi
 
 # ---------------------------------------------------------
@@ -283,6 +484,114 @@ if [ "$USES_IMMORTAL_LUCI" != "true" ]; then
   if [ "$ADD_ZEROTIER_LUCI" = "true" ] && [ ! -f "$PKG_DIR/luci-app-zerotier/Makefile" ]; then
     echo "::error::luci-app-zerotier 未拉到"
     exit 1
+  fi
+  if [ "$ADD_VLMCSD" = "true" ] && [ ! -f "$PKG_DIR/luci-app-vlmcsd/Makefile" ]; then
+    echo "::error::luci-app-vlmcsd 未拉到"
+    exit 1
+  fi
+fi
+
+if [ "$ADD_PASSWALL2" = "true" ]; then
+  # 只校验 feed 没有、必须由 passwall-packages 提供的那些
+  # （xray-core / v2ray-geodata 已删，改由官方 feed 提供，不在此列）
+  for d in openwrt-passwall2/luci-app-passwall2 \
+           openwrt-passwall-packages/chinadns-ng \
+           openwrt-passwall-packages/tcping \
+           openwrt-passwall-packages/geoview \
+           openwrt-passwall-packages/shadowsocks-rust \
+           openwrt-passwall-packages/shadowsocksr-libev \
+           openwrt-passwall-packages/simple-obfs \
+           openwrt-passwall-packages/v2ray-plugin; do
+    if [ ! -f "$PKG_DIR/$d/Makefile" ]; then
+      echo "::error::$d 未拉到，luci-app-passwall2 的依赖会被 defconfig 静默剔除"
+      exit 1
+    fi
+  done
+
+  # 反向校验：这 5 个必须已被删除，否则会与 feed 版重复定义、把 sing-box-tiny 顶掉
+  for d in sing-box smartdns microsocks xray-core v2ray-geodata; do
+    if [ -d "$PKG_DIR/openwrt-passwall-packages/$d" ]; then
+      echo "::error::passwall 版 $d 仍然存在，会与官方 feed 版冲突（sing-box-tiny 会消失）"
+      exit 1
+    fi
+  done
+fi
+
+if [ "$ADD_WECHATPUSH" = "true" ] \
+   && [ ! -f "$PKG_DIR/luci-app-wechatpush-tty228/Makefile" ]; then
+  echo "::error::luci-app-wechatpush 未拉到（预期在 $PKG_DIR/luci-app-wechatpush-tty228）"
+  exit 1
+fi
+
+if [ "$ADD_DDNS_DNSPOD" = "true" ]; then
+  for f in Makefile files/update_dnspod_com.sh files/dnspod.com.json; do
+    if [ ! -f "$PKG_DIR/ddns-scripts-dnspod-com-local/$f" ]; then
+      echo "::error::ddns-scripts-dnspod-com-local/$f 缺失，dnspod.com 脚本编不进固件"
+      exit 1
+    fi
+  done
+fi
+
+if [ "$ADD_VLMCSD" = "true" ]; then
+  # 自带版本必须就位，且 init 里不能有 procd_add_jail（本机型内核无 SECCOMP/NAMESPACES）
+  VLM_INIT="$PKG_DIR/vlmcsd-local/files/vlmcsd.init"
+  if [ ! -f "$VLM_INIT" ]; then
+    echo "::error::$VLM_INIT 缺失，vlmcsd 编不进固件"
+    exit 1
+  fi
+  # 只查非注释行，注释里提到 procd_add_jail 是说明性文字，不算
+  if grep -vE '^[[:space:]]*#' "$VLM_INIT" | grep -q 'procd_add_jail'; then
+    echo "::error::$VLM_INIT 仍含 procd_add_jail，本机型内核无 SECCOMP/NAMESPACES，服务会起不来"
+    exit 1
+  fi
+  echo "✅ vlmcsd init 就绪: $VLM_INIT（无 ujail）"
+fi
+
+# ---------------------------------------------------------
+# autocore：LuCI 首页显示 SoC 温度（Architecture 行）
+#
+# 本步只做「确认 autocore 在源码里」，不修改它的 Makefile。
+#
+# 为什么启用 autocore 就有温度：
+#   autocore 无条件安装 /sbin/cpuinfo（不像 tempinfo 有 TARGETID 条件），
+#   该脚本在非 x86/bcm/ipq 平台走 `*)` 分支，读
+#   /sys/class/thermal/thermal_zone0/temp。rtl9617c 目标只定义一个
+#   thermal zone（rtk-taurus.dtsi 的 thermal-zones/cpu-thermal），
+#   所以 thermal_zone0 必然是 cpu-thermal，能直接读到温度。
+#
+#   首页 10_system.js 里：
+#       _('Architecture'), cpuinfo.cpuinfo || boardinfo.system
+#   所以 cpuinfo 的输出（形如
+#       ARMv8 Processor rev 1 x 4 (1000MHz, 47.2°C)
+#   ）会连温度一起显示在 Architecture 这一行。
+#
+#   另外 autocore 自带 luci-mod-status-autocore.json，授予 ubus
+#   getCPUInfo 权限 —— luci-mod-status-index 自带 ACL 里没有它，
+#   缺了会被 rpcd 拒绝、Architecture 退回 boardinfo.system（只有 arm64）。
+#   所以 /sbin/cpuinfo 与这个 ACL 都依赖 autocore 在位。
+#
+# ⚠ 不启用 autocore 则 /sbin/cpuinfo 不存在 → getCPUInfo 返回 {}
+#   → Architecture 行没有任何温度。这就是首页原先没温度的原因。
+#
+# ⚠ autocore 只存在于 crysister/rtl9617c-immortalwrt 的
+#   package/emortal/autocore；lyq1996/rtl9617c-openwrt 没有这个包。
+#   那种情况下只告警，不中断构建。
+# ---------------------------------------------------------
+if [ "$ADD_AUTOCORE" = "true" ]; then
+  AUTOCORE_MK=""
+  for f in package/emortal/autocore/Makefile package/lean/autocore/Makefile; do
+    [ -f "$f" ] && AUTOCORE_MK="$f" && break
+  done
+
+  if [ -z "$AUTOCORE_MK" ]; then
+    echo "::warning::当前源码没有 autocore（lyq1996 源码不含此包）"
+    echo "::warning::LuCI 首页 Architecture 行不会显示 SoC 温度"
+  else
+    if [ ! -f "$(dirname "$AUTOCORE_MK")/files/cpuinfo" ]; then
+      echo "::error::$AUTOCORE_MK 存在但缺少 files/cpuinfo，温度将无法显示"
+      exit 1
+    fi
+    echo "✅ autocore 就绪: $AUTOCORE_MK（cpuinfo 无条件安装，含 SoC 温度）"
   fi
 fi
 
