@@ -411,20 +411,48 @@ if [ "$ADD_WECHATPUSH" = "true" ]; then
       exit 1
     else
       echo "--- 应用 PR #419 补丁（cron 计划任务注册移到服务启动）---"
-      if ! ( cd "$WP_DIR" && git apply --check -p1 "$WP_PATCH" 2>/dev/null ); then
+
+      # ⚠ 不能直接在 $WP_DIR 里 `git apply`：
+      #   本脚本的 cwd 是 openwrt/（一个 git 仓库），而 $WP_DIR 是它下面的
+      #   package/custom/...。git apply 会向上找到 openwrt/.git，按**父仓库
+      #   根目录**解析补丁里的路径，于是找不到 root/usr/share/... 就静默跳过，
+      #   返回 0 但文件根本没改（2026-12-09 run 48255006816 就是这样失败的：
+      #   --check 通过、apply "成功"，随后校验发现 cron 仍在，构建中断）。
+      #
+      #   解决办法：在 $WP_DIR 里临时 git init，让补丁路径以该目录为根解析；
+      #   打完立刻删掉这个 .git，避免污染外层仓库与 feeds 扫描。
+      WP_GIT_TMP=""
+      if [ ! -d "$WP_DIR/.git" ]; then
+        git -C "$WP_DIR" init -q . 2>/dev/null && WP_GIT_TMP="$WP_DIR/.git"
+      fi
+      wp_apply_cleanup() {
+        [ -n "$WP_GIT_TMP" ] && rm -rf "$WP_GIT_TMP"
+        WP_GIT_TMP=""
+      }
+
+      if ! git -C "$WP_DIR" apply --check -p1 "$WP_PATCH" 2>/dev/null; then
+        wp_apply_cleanup
         echo "::error::PR #419 补丁无法应用，上游脚本结构可能已变化"
         echo "::error::补丁: $WP_PATCH"
         echo "::error::目标: $WP_SCRIPT"
         exit 1
       fi
-      ( cd "$WP_DIR" && git apply -p1 "$WP_PATCH" )
-      # 应用后校验：cron 必须已从 read_config 移除、并出现在 main 里
+      if ! git -C "$WP_DIR" apply -p1 "$WP_PATCH"; then
+        wp_apply_cleanup
+        echo "::error::PR #419 补丁应用失败"
+        exit 1
+      fi
+      wp_apply_cleanup
+
+      # 应用后校验：必须真的落到目标文件上（防止再次出现"返回 0 但没改"）
       if sed -n '/^read_config()/,/^}/p' "$WP_SCRIPT" | grep -qE '^[[:space:]]*cron[[:space:]]*$'; then
         echo "::error::补丁已应用但 read_config() 里仍有 cron 调用"
+        echo "::error::目标文件: $WP_SCRIPT"
         exit 1
       fi
       if ! grep -q 'silent_run cron' "$WP_SCRIPT"; then
         echo "::error::补丁已应用但 main() 里没有 silent_run cron"
+        echo "::error::目标文件: $WP_SCRIPT"
         exit 1
       fi
       echo "✅ PR #419 补丁已应用（cron 不再从定时推送中重启）"
