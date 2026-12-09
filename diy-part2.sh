@@ -7,6 +7,7 @@
 #   1) 时区 Asia/Shanghai (CST-8)
 #   2) 校验 files/www/iptv.m3u8 是否被带入（只校验，不生成）
 #   3) 校验 autocore 在位（首页 Architecture 行 SoC 温度）
+#   3b) 校验 wechatpush PR #419 补丁（cron 计划任务注册）
 #   4) vlmcsd 去重（feed 有就用 feed 版）并去掉 feed 版 init 的 procd_add_jail
 #   5) dnspod.com 去重（feed 有就用 feed 版）
 #
@@ -95,6 +96,35 @@ if [ -n "$AUTOCORE_DIR" ]; then
   fi
 else
   echo "::warning::当前源码没有 autocore（lyq1996 源码不含此包），首页 Architecture 行不会有温度"
+fi
+
+# ---------------------------------------------------------
+# 2c. 校验 wechatpush PR #419 补丁是否到位
+#
+#     https://github.com/tty228/luci-app-wechatpush/pull/419
+#
+#     问题：send 在 read_config() 里调用 cron()，而 cron() 会
+#     `/etc/init.d/cron stop` + `start`。新版 procd 在服务退出时清理同一
+#     cgroup 的剩余进程，定时推送脚本正属于 cron 的 cgroup → stop 时被杀，
+#     执行不到 start，表现为推送中断 + cron 服务停止。
+#
+#     diy-part1.sh 已负责应用补丁（并在上游合并后自动跳过）。
+#     这里只做最终校验：脚本里 read_config() 不能再有裸 cron 调用，
+#     否则定时推送会误杀 cron。
+#
+#     上游若已合并，补丁不会被打，但上面的条件同样成立 → 校验依然通过。
+# ---------------------------------------------------------
+WP_SCRIPT="package/custom/luci-app-wechatpush-tty228/root/usr/share/wechatpush/wechatpush"
+
+if [ -f "$WP_SCRIPT" ]; then
+  if sed -n '/^read_config()/,/^}/p' "$WP_SCRIPT" | grep -qE '^[[:space:]]*cron[[:space:]]*$'; then
+    echo "::error::wechatpush 的 read_config() 仍在调用 cron，定时推送会误杀 cron 服务"
+    echo "::error::PR #419 补丁未生效，检查 diy-part1.sh 的 ADD_WECHATPUSH 段"
+    exit 1
+  fi
+  echo "✅ wechatpush PR #419 已生效（cron 不再从定时推送中重启）"
+else
+  echo "::warning::未找到 $WP_SCRIPT（未启用 wechatpush 时属正常）"
 fi
 
 # ---------------------------------------------------------

@@ -128,7 +128,7 @@ if (!access('/sbin/cpuinfo')) return {};
 | `luci-app-gecoosac` | `gecoosac`、`openssl-util`、`coreutils-timeout` | 由 `diy-part1.sh` 从 `laipeng668/luci-app-gecoosac` 展平拷贝并修正 `LICENSE` 路径 |
 | `luci-app-upnp` | `miniupnpd` | 官方 OpenWrt `luci` / `packages` feed |
 | `luci-app-passwall2` | `xray-core`、`chinadns-ng`、`tcping`、`geoview`、`shadowsocks-rust-sslocal`、`shadowsocksr-libev-ssr-{local,redir}`、`simple-obfs-client`、`v2ray-plugin`、`v2ray-geo{ip,site}`、`haproxy` | 界面来自 `Openwrt-Passwall/openwrt-passwall2`，内核来自 `xiaorouji/openwrt-passwall-packages`，均由 `diy-part1.sh` 拉取到 `package/custom`。其中 `sing-box` / `smartdns` / `microsocks` / `xray-core` / `v2ray-geodata` 五个子包**改用官方 feed 版**（见下方说明） |
-| `luci-app-wechatpush` | `curl`、`jq`、`bash`、`iputils-arping`、`luci-lua-runtime` | 由 `diy-part1.sh` 从 `tty228/luci-app-wechatpush` 拉取 |
+| `luci-app-wechatpush` | `curl`、`jq`、`bash`、`iputils-arping`、`luci-lua-runtime` | 由 `diy-part1.sh` 从 `tty228/luci-app-wechatpush` 拉取；并应用上游 PR [#419](https://github.com/tty228/luci-app-wechatpush/pull/419) 修复（见下方说明） |
 | `luci-app-ddns` | `ddns-scripts`、`ddns-scripts-services`、`ddns-scripts-dnspod`、`ddns-scripts-dnspod-v3`、`ddns-scripts-dnspod-com` | 前四个来自官方 `luci` / `packages` feed；`dnspod.com` 扩展官方缺失，随仓库自带于 `packages/ddns-scripts-dnspod-com` |
 | `luci-app-vlmcsd` | `vlmcsd` | `vlmcsd` 随仓库自带于 `packages/vlmcsd`（官方 feed 无此包）；界面由 `diy-part1.sh` 从 `immortalwrt/luci` 稀疏拉取 |
 
@@ -147,6 +147,24 @@ if (!access('/sbin/cpuinfo')) return {};
 > `openwrt-passwall-packages` 里也有一个 `sing-box` 目录，与官方 `packages` feed 的 `net/sing-box` **目录同名**。`include/scan.awk` 遇到同名时会把本地那份标记为 override 但仍参与扫描，而 `scripts/feeds` 又拒绝用本地版覆盖 feed 版（日志里 `Not overriding core package 'sing-box'`）。两者叠加的结果是 kconfig 里 `Package/sing-box` 取自**本地那份**——它只有完整版、没有 tiny 变体，于是 `sing-box-tiny` 符号凭空消失，`defconfig` 静默剔除它，而 `+sing-box` 依赖反而点亮了完整版。
 >
 > 表现为「校验关键包」同时报 `sing-box 不应启用` 与 `sing-box-tiny 没有生效`。**修复方式**：`diy-part1.sh` 克隆后直接删掉 5 个与 feed 同名的子目录（`sing-box`、`smartdns`、`microsocks`、`xray-core`、`v2ray-geodata`），全部改用官方 feed 版。其中 `xray-core` 与 `v2ray-geodata` 的 feed 版与 passwall 版版本一致、包名一致（`v2ray-geodata` 同样提供 `v2ray-geoip` / `v2ray-geosite`），不影响 passwall2 功能。
+
+#### wechatpush：PR #419 修复（cron 计划任务）
+
+本仓库会应用上游 PR [#419](https://github.com/tty228/luci-app-wechatpush/pull/419)（作者 Aethersailor），补丁文件为 `patches/wechatpush-pr419-cron-scheduled-send.patch`。
+
+**问题**：`wechatpush` 的 `send` 在 `read_config()` 里调用 `cron()`，而 `cron()` 会先 `/etc/init.d/cron stop` 再 `start`。新版 procd 在服务退出时会清理同一 cgroup 中的剩余进程（[procd@2de3d0e2](https://github.com/openwrt/procd/commit/2de3d0e2fdcf)，[ImmortalWrt 56d9cd66](https://github.com/immortalwrt/immortalwrt/commit/56d9cd66a8ec)），而定时推送脚本本身属于 `cron` 服务的 cgroup —— 于是在 `stop` 时被一起杀掉，执行不到后面的 `start`。
+
+表现：推送在发送前中断，随后 `cron` 服务停止，**其他系统计划任务也不再执行**（`crontab` 条目仍在）。本固件是 ImmortalWrt 内核 + 新版 procd，正好命中该缺陷，而定时推送又是 wechatpush 的主要用法，所以必须修。
+
+**修改**：把 `cron()` 从 `read_config()` 移到 `main()` 的服务启动流程；定时发送与测试发送仍各自读取配置并进入发送入口。
+
+**上游合并后自动跳过**：`diy-part1.sh` 在打补丁前会做三重判断，任一成立即跳过，所以上游合并后本补丁自动失效、不会重复应用也不会因上下文变化报错：
+
+1. 源码里 `read_config()` 已不再含裸 `cron` 调用
+2. `main()` 里已有 `silent_run cron`
+3. GitHub API 报告该 PR 已 `merged`
+
+> 网络不可用或触发 API 速率限制时，按「未合并」处理并继续尝试打补丁——补丁本身有 `git apply --check` 与打完后的一致性校验兜底。`diy-part2.sh` 还会在最后再校验一次 `read_config()` 里确实没有 `cron`，防止静默产出有缺陷的固件。
 
 #### DDNS：dnspod 三套脚本
 
@@ -186,7 +204,8 @@ if (!access('/sbin/cpuinfo')) return {};
 | `configs/rtl9617c.config` | RTL9617C 基准配置（公共套件 + 中文 LuCI + 附加插件组合） |
 | `configs/release.config` | 额外网络增强包（BBR / CAKE / flow offload / WireGuard / tproxy / UPnP 等），自动叠加 |
 | `diy-part1.sh` | feeds update 前拉取 `homeproxy` / `luci-app-zerotier` / `gecoosac` / `passwall2` / `wechatpush` / `luci-app-vlmcsd` 到 `package/custom`，并拷入仓库自带的 `vlmcsd` 与 `ddns-scripts-dnspod-com` |
-| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`、校验 `files/www/iptv.m3u8` 与 autocore 温度补丁，并对 `vlmcsd`/`dnspod.com` 做去重与去 `procd_add_jail` |
+| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`、校验 `files/www/iptv.m3u8`、autocore 温度与 wechatpush PR #419 补丁，并对 `vlmcsd`/`dnspod.com` 做去重与去 `procd_add_jail` |
+| `patches/wechatpush-pr419-cron-scheduled-send.patch` | 上游 PR #419：把 cron 计划任务注册从 `read_config()` 移到服务启动，避免定时推送误杀 cron（上游合并后自动跳过） |
 | `packages/vlmcsd/` | 仓库自带的 `vlmcsd` 包（KMS 激活服务），init 已按本机型内核去掉 ujail |
 | `packages/ddns-scripts-dnspod-com/` | 仓库自带的 dnspod.com DDNS 更新脚本（官方 feed 缺） |
 | `files/www/iptv.m3u8` | 自定义 IPTV 直播列表，打包至固件 `/www/iptv.m3u8` |

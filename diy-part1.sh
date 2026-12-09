@@ -345,6 +345,91 @@ if [ "$ADD_WECHATPUSH" = "true" ]; then
     exit 1
   fi
   echo "✅ 已就绪: luci-app-wechatpush（目录 $WP_DIR，包名已固定）"
+
+  # -------------------------------------------------------
+  # 应用上游 PR #419：避免定时推送时重启 cron
+  #
+  # https://github.com/tty228/luci-app-wechatpush/pull/419
+  #
+  # 问题：wechatpush 的 send 在 read_config() 里调用 cron()，而 cron()
+  # 会先 /etc/init.d/cron stop 再 start。新版 procd（openwrt/procd@2de3d0e2fdcf，
+  # ImmortalWrt 56d9cd66a8ec）会在服务退出时清理同一 cgroup 的剩余进程，
+  # 定时推送脚本正属于 cron 的 cgroup → stop 时被一起杀掉，执行不到 start。
+  # 表现为推送中断、cron 服务停止、其他系统计划任务也不再执行。
+  #
+  # 本固件是 ImmortalWrt 内核 + 新版 procd，正好命中该缺陷。
+  #
+  # 判定是否还需要打补丁（三种情况，任一成立就跳过）：
+  #   1. 源码里 read_config() 已不再含裸 cron   → 上游已合并
+  #   2. main() 里已有 silent_run cron          → 上游已合并（同上，双保险）
+  #   3. GitHub API 报告该 PR 已 merged          → 上游已合并
+  # 这样上游合并后本补丁会自动失效，不会重复应用、也不会因上下文变化报错。
+  # -------------------------------------------------------
+  WP_SCRIPT="$WP_DIR/root/usr/share/wechatpush/wechatpush"
+  WP_PATCH="${GITHUB_WORKSPACE:-$PWD}/patches/wechatpush-pr419-cron-scheduled-send.patch"
+
+  if [ ! -f "$WP_SCRIPT" ]; then
+    echo "::warning::未找到 $WP_SCRIPT，跳过 PR #419 补丁"
+  else
+    wp_already_merged=false
+
+    # 判定 1/2：看源码内容。
+    # 注意这可能是「上游已合并」，也可能是「本脚本上一次已经打过补丁」
+    # （重复执行 diy-part1.sh 时会走这里），两种情况都应当跳过。
+    if ! sed -n '/^read_config()/,/^}/p' "$WP_SCRIPT" | grep -qE '^[[:space:]]*cron[[:space:]]*$'; then
+      wp_already_merged=true
+      echo "ℹ️ read_config() 里已无 cron 调用（上游已合并，或本补丁此前已应用）"
+    elif grep -q 'silent_run cron' "$WP_SCRIPT"; then
+      wp_already_merged=true
+      echo "ℹ️ main() 里已有 silent_run cron（上游已合并，或本补丁此前已应用）"
+    fi
+
+    # 判定 3：查 PR 状态（网络失败不算合并，继续按未合并处理）
+    if [ "$wp_already_merged" != "true" ]; then
+      pr_state="$(curl -fsSL --max-time 20 \
+        -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/tty228/luci-app-wechatpush/pulls/419" 2>/dev/null \
+        | tr -d '\n' | sed -n 's/.*"merged"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
+      case "$pr_state" in
+        true)
+          wp_already_merged=true
+          echo "ℹ️ GitHub API 报告 PR #419 已合并，跳过补丁"
+          ;;
+        false)
+          echo "ℹ️ GitHub API 报告 PR #419 仍处于未合并状态"
+          ;;
+        *)
+          echo "::warning::无法获取 PR #419 状态（网络或速率限制），按未合并处理"
+          ;;
+      esac
+    fi
+
+    if [ "$wp_already_merged" = "true" ]; then
+      echo "⏭️ 跳过 PR #419 补丁（上游已包含该修复）"
+    elif [ ! -f "$WP_PATCH" ]; then
+      echo "::error::$WP_PATCH 不存在，wechatpush 定时推送会误杀 cron"
+      exit 1
+    else
+      echo "--- 应用 PR #419 补丁（cron 计划任务注册移到服务启动）---"
+      if ! ( cd "$WP_DIR" && git apply --check -p1 "$WP_PATCH" 2>/dev/null ); then
+        echo "::error::PR #419 补丁无法应用，上游脚本结构可能已变化"
+        echo "::error::补丁: $WP_PATCH"
+        echo "::error::目标: $WP_SCRIPT"
+        exit 1
+      fi
+      ( cd "$WP_DIR" && git apply -p1 "$WP_PATCH" )
+      # 应用后校验：cron 必须已从 read_config 移除、并出现在 main 里
+      if sed -n '/^read_config()/,/^}/p' "$WP_SCRIPT" | grep -qE '^[[:space:]]*cron[[:space:]]*$'; then
+        echo "::error::补丁已应用但 read_config() 里仍有 cron 调用"
+        exit 1
+      fi
+      if ! grep -q 'silent_run cron' "$WP_SCRIPT"; then
+        echo "::error::补丁已应用但 main() 里没有 silent_run cron"
+        exit 1
+      fi
+      echo "✅ PR #419 补丁已应用（cron 不再从定时推送中重启）"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------
