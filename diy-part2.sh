@@ -128,6 +128,57 @@ else
 fi
 
 # ---------------------------------------------------------
+# 2d. luci-app-upnp：修复「活动端口映射列表为空」
+#
+#     LuCI 的 UPnP 页面（服务 → UPnP IGD & PCP/NAT-PMP）里
+#     「Active Service Port Maps」始终为空，但映射实际是生效的。
+#
+#     数据链路：upnp.js → ubus luci.upnp.get_status →
+#               /usr/share/rpcd/ucode/luci.upnp →
+#               popen('nft --handle list chain inet fw4 upnp_prerouting')
+#
+#     luci.upnp 用正则解析 nft 文本输出，写死了
+#         th dport ([0-9]+) dnat ip to
+#     而 miniupnpd-nftables 2.3.11 生成的规则中间多了一段计数器：
+#         ... th dport 31937 counter packets 0 bytes 0 dnat ip to 192.168.1.205:31937
+#     正则对不上 → 所有规则被丢弃 → 页面显示无映射。
+#     /var/run/miniupnpd.leases 与 nft 链本身都是齐的，纯显示层 bug。
+#
+#     补丁把中间空白放宽为 `.*`（同行内匹配、可匹配空串，旧格式仍兼容）。
+#
+#     ⚠ 必须在 feeds update 之后打：目标文件在 feeds/luci 里，
+#       diy-part1.sh 跑在 feeds 之前，那时路径还不存在。
+#       本脚本（diy-part2.sh）位于 Install feeds 之后，时机正确。
+# ---------------------------------------------------------
+if [ -d feeds ]; then
+  UPNP_UC=""
+  for f in feeds/*/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp; do
+    [ -f "$f" ] && UPNP_UC="$f" && break
+  done
+
+  if [ -z "$UPNP_UC" ]; then
+    echo "ℹ️ 未找到 luci-app-upnp 的 luci.upnp（未启用该包时属正常），跳过"
+  else
+    # 已含 "dport ([0-9]+).* dnat" 说明上游已修复
+    if grep -q 'th dport (\[0-9\]+)\.\* dnat ip to' "$UPNP_UC"; then
+      echo "ℹ️ $UPNP_UC 正则已是修复版（上游已修或本补丁此前已应用），跳过"
+    elif ! grep -q 'th dport (\[0-9\]+) dnat ip to' "$UPNP_UC"; then
+      echo "::warning::$UPNP_UC 未找到预期的旧正则，上游结构可能已变化，跳过补丁"
+      grep -n 'th dport' "$UPNP_UC" | sed 's/^/  当前: /' || true
+    else
+      # 就地替换，不依赖 git（feeds 是独立 git 仓库，且此文件路径唯一）
+      sed -i 's|th dport (\[0-9\]+) dnat ip to|th dport ([0-9]+).* dnat ip to|' "$UPNP_UC"
+      if ! grep -q 'th dport (\[0-9\]+)\.\* dnat ip to' "$UPNP_UC"; then
+        echo "::error::$UPNP_UC 补丁未能生效，UPnP 页面仍会显示无映射"
+        exit 1
+      fi
+      echo "✅ luci-app-upnp 已修复（nft counter 段不再导致映射列表为空）"
+      grep -n 'th dport (\[0-9\]+)\.\* dnat ip to' "$UPNP_UC" | sed 's/^/   /'
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------
 # 3. vlmcsd：避免同名包重复定义 + 去掉 feed 版 init 的 procd_add_jail
 #
 #    diy-part1.sh 把自带版 vlmcsd 放在 packages/custom/vlmcsd-local（目录名

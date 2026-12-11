@@ -1,0 +1,72 @@
+luci-app-upnp: tolerate nft counter segment when parsing port maps
+================================================================
+
+问题
+----
+LuCI 的「服务 → UPnP IGD & PCP/NAT-PMP」页面里，「Active Service Port Maps」
+列表始终为空（显示 "There are no active port maps."），但端口映射实际是
+生效的。
+
+数据来源链路：
+  upnp.js  →  ubus luci.upnp.get_status
+           →  /usr/share/rpcd/ucode/luci.upnp
+           →  popen('nft --handle list chain inet fw4 upnp_prerouting')
+
+luci.upnp 用正则解析 nft 的文本输出。它写死了规则格式：
+
+    th dport ([0-9]+) dnat ip to
+
+但 miniupnpd-nftables 2.3.11（ImmortalWrt SNAPSHOT 上）实际生成的规则里，
+`th dport N` 和 `dnat ip to` 之间多了一段计数器：
+
+    iif "pppoe-wan" @nh,72,8 0x11 th dport 31937 counter packets 0 bytes 0 \
+        dnat ip to 192.168.1.205:31937
+
+正则对不上，所有规则被丢弃，页面于是显示「无活动端口映射」。
+同时 /var/run/miniupnpd.leases 与 nft 链里都是齐全的，UPnP 本身工作正常
+——纯显示层 bug。
+
+上游 openwrt/luci 与 immortalwrt/luci 的 master 分支目前仍是旧正则，
+属尚未修复的上游 bug。
+
+修改
+----
+把 dport 与 dnat 之间的空白放宽为 `.*`：
+
+    - th dport ([0-9]+) dnat ip to
+    + th dport ([0-9]+).* dnat ip to
+
+`.*` 在同一行内匹配，不会跨行；且 `.*` 可匹配空串，因此没有 counter 段的
+旧格式照样命中，向后兼容。
+
+实测（用故障固件的真实规则行）：
+    带 counter 的 UDP 行  → 旧正则 no / 新正则 MATCH (UDP 31937 → 192.168.1.205:31937)
+    带 counter 的 TCP 行  → 旧正则 no / 新正则 MATCH (TCP 51234 → 192.168.1.186:51234)
+    无 counter 的旧格式   → 旧正则 MATCH / 新正则 MATCH（兼容性保持）
+
+应用位置
+--------
+目标文件在 luci feed 里：
+    feeds/luci/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp
+
+由 diy-part1.sh 在 feeds update 之后打补丁（feeds 尚未 clone 时无法打）。
+幂等：若上游已修复（正则里已含 `.*`），脚本会跳过。
+
+注意
+----
+`iif ".+"` 匹配任意接口名（不限于 wan）是**原有**行为，本补丁未改动，
+以免扩大改动面。
+
+--- 补丁正文 ---
+
+--- a/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp
++++ b/applications/luci-app-upnp/root/usr/share/rpcd/ucode/luci.upnp
+@@ -67,7 +67,7 @@
+ 
+ 			if (nft) {
+ 				for (let line = nft.read('line'), num = 1; length(line); line = nft.read('line')) {
+-					let m = match(line, /^\t\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+) dnat ip to ([0-9.]+):([0-9]+)/);
++					let m = match(line, /^\t\tiif ".+" @nh,72,8 (0x6|0x11) th dport ([0-9]+).* dnat ip to ([0-9.]+):([0-9]+)/);
+ 
+ 					if (m) {
+ 						push(rules, {

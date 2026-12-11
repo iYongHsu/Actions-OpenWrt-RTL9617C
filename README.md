@@ -126,7 +126,7 @@ if (!access('/sbin/cpuinfo')) return {};
 | `luci-app-zerotier` | `zerotier` | `zerotier` 来自官方 `packages`；官方 `luci` 缺界面，由 `diy-part1.sh` 从 `immortalwrt/luci` 稀疏拉取并修正 `luci.mk` 路径 |
 | `luci-app-homeproxy` | `sing-box-tiny`、`firewall4`、`kmod-nft-tproxy`、`ucode-mod-digest` | `sing-box-tiny` 来自官方 `packages`（精简版，去掉 `libcronet`，保留 QUIC/uTLS/gVisor/Clash API）；由 `diy-part1.sh` 从 `immortalwrt/homeproxy` 拉取界面 |
 | `luci-app-gecoosac` | `gecoosac`、`openssl-util`、`coreutils-timeout` | 由 `diy-part1.sh` 从 `laipeng668/luci-app-gecoosac` 展平拷贝并修正 `LICENSE` 路径 |
-| `luci-app-upnp` | `miniupnpd` | 官方 OpenWrt `luci` / `packages` feed |
+| `luci-app-upnp` | `miniupnpd` | 官方 OpenWrt `luci` / `packages` feed；`diy-part2.sh` 会修一处上游正则 bug（见下方说明） |
 | `luci-app-passwall2` | `xray-core`、`chinadns-ng`、`tcping`、`geoview`、`shadowsocks-rust-sslocal`、`shadowsocksr-libev-ssr-{local,redir}`、`simple-obfs-client`、`v2ray-plugin`、`v2ray-geo{ip,site}`、`haproxy` | 界面来自 `Openwrt-Passwall/openwrt-passwall2`，内核来自 `xiaorouji/openwrt-passwall-packages`，均由 `diy-part1.sh` 拉取到 `package/custom`。其中 `sing-box` / `smartdns` / `microsocks` / `xray-core` / `v2ray-geodata` 五个子包**改用官方 feed 版**（见下方说明） |
 | `luci-app-wechatpush` | `curl`、`jq`、`bash`、`iputils-arping`、`luci-lua-runtime` | 由 `diy-part1.sh` 从 `tty228/luci-app-wechatpush` 拉取；并应用上游 PR [#419](https://github.com/tty228/luci-app-wechatpush/pull/419) 修复（见下方说明） |
 | `luci-app-ddns` | `ddns-scripts`、`ddns-scripts-services`、`ddns-scripts-dnspod`、`ddns-scripts-dnspod-v3`、`ddns-scripts-dnspod-com` | 前四个来自官方 `luci` / `packages` feed；`dnspod.com` 扩展官方缺失，随仓库自带于 `packages/ddns-scripts-dnspod-com` |
@@ -166,6 +166,43 @@ if (!access('/sbin/cpuinfo')) return {};
 
 > 网络不可用或触发 API 速率限制时，按「未合并」处理并继续尝试打补丁——补丁本身有 `git apply --check` 与打完后的一致性校验兜底。`diy-part2.sh` 还会在最后再校验一次 `read_config()` 里确实没有 `cron`，防止静默产出有缺陷的固件。
 
+#### luci-app-upnp：修复「活动端口映射列表为空」
+
+LuCI 的「服务 → UPnP IGD & PCP/NAT-PMP」页面里，「Active Service Port Maps」列表一直是空的（显示 *There are no active port maps.*），但**端口映射实际是生效的**——纯显示层 bug。
+
+数据链路：
+
+```
+upnp.js  →  ubus luci.upnp.get_status
+         →  /usr/share/rpcd/ucode/luci.upnp
+         →  popen('nft --handle list chain inet fw4 upnp_prerouting')
+```
+
+`luci.upnp` 用正则解析 nft 的**文本输出**，写死了规则格式：
+
+```ucode
+th dport ([0-9]+) dnat ip to
+```
+
+而 `miniupnpd-nftables` 2.3.11（ImmortalWrt SNAPSHOT 上）实际生成的规则里，`th dport N` 与 `dnat ip to` 之间多了一段计数器：
+
+```
+iif "pppoe-wan" @nh,72,8 0x11 th dport 31937 counter packets 0 bytes 0 dnat ip to 192.168.1.205:31937
+```
+
+正则对不上 → 所有规则被丢弃 → 页面显示无映射。此时 `/var/run/miniupnpd.leases` 与 `nft list chain inet fw4 upnp_prerouting` 都是齐全的，UPnP 本身工作正常。
+
+**修法**：把中间空白放宽为 `.*`（同行内匹配、可匹配空串，无 counter 的旧格式照样命中，向后兼容）：
+
+```ucode
+- th dport ([0-9]+) dnat ip to
++ th dport ([0-9]+).* dnat ip to
+```
+
+`diy-part2.sh` 在 **feeds update 之后**就地 `sed` 这行（目标文件在 `feeds/luci` 里，`diy-part1.sh` 跑在 feeds 之前时路径还不存在）。幂等：正则已是修复版就跳过；上游若改了这段结构，会打 `::warning::` 并跳过而不是改坏文件。
+
+> 该 bug 在 `openwrt/luci` 与 `immortalwrt/luci` 的 master 上均未修复。`iif ".+"` 匹配任意接口名（不限 wan）是**原有**行为，本补丁未改动。
+
 #### DDNS：dnspod 三套脚本
 
 `ddns-scripts` 装上后，DDNS 服务的 provider 下拉里会同时出现三个 dnspod 选项：
@@ -204,8 +241,9 @@ if (!access('/sbin/cpuinfo')) return {};
 | `configs/rtl9617c.config` | RTL9617C 基准配置（公共套件 + 中文 LuCI + 附加插件组合） |
 | `configs/release.config` | 额外网络增强包（BBR / CAKE / flow offload / WireGuard / tproxy / UPnP 等），自动叠加 |
 | `diy-part1.sh` | feeds update 前拉取 `homeproxy` / `luci-app-zerotier` / `gecoosac` / `passwall2` / `wechatpush` / `luci-app-vlmcsd` 到 `package/custom`，并拷入仓库自带的 `vlmcsd` 与 `ddns-scripts-dnspod-com` |
-| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`、校验 `files/www/iptv.m3u8`、autocore 温度与 wechatpush PR #419 补丁，并对 `vlmcsd`/`dnspod.com` 做去重与去 `procd_add_jail` |
+| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`、校验 `files/www/iptv.m3u8`、autocore 温度与 wechatpush PR #419 补丁、修复 `luci-app-upnp` 映射列表正则，并对 `vlmcsd`/`dnspod.com` 做去重与去 `procd_add_jail` |
 | `patches/wechatpush-pr419-cron-scheduled-send.patch` | 上游 PR #419：把 cron 计划任务注册从 `read_config()` 移到服务启动，避免定时推送误杀 cron（上游合并后自动跳过） |
+| `patches/luci-app-upnp-nft-counter.patch` | 修复 `luci.upnp` 解析 nft 规则时不容忍 `counter` 段、导致 UPnP 页面映射列表为空的 bug（说明文档形式，实际由 `diy-part2.sh` 就地 sed 应用） |
 | `packages/vlmcsd/` | 仓库自带的 `vlmcsd` 包（KMS 激活服务），init 已按本机型内核去掉 ujail |
 | `packages/ddns-scripts-dnspod-com/` | 仓库自带的 dnspod.com DDNS 更新脚本（官方 feed 缺） |
 | `files/www/iptv.m3u8` | 自定义 IPTV 直播列表，打包至固件 `/www/iptv.m3u8` |
