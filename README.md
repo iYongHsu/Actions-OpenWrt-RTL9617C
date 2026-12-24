@@ -44,21 +44,25 @@
 
 ## 支持机型表
 
-均采用 `rtl9617c/generic` + `PER_DEVICE_ROOTFS=y`，构建系统会按机型自动合入 `target/linux/rtl9617c/image/Makefile` 中定义的专属驱动包：
+均采用 `<BOARD>/generic` + `PER_DEVICE_ROOTFS=y`，构建系统会按机型自动合入 `target/linux/<BOARD>/image/Makefile` 中定义的专属驱动包：
+
+> `BOARD` 由 workflow 从上游源码动态探测：旧上游 `lyq1996/rtl9617c-openwrt` 为 `rtl9617c`；`crysister/rtl9617c-immortalwrt` 自 `d9d93162b`（2026-12-22）起改名为 `taurus`。Kconfig 符号随 `BOARD` 自动切换（`CONFIG_TARGET_<BOARD>_*`），因此两种上游都兼容。
 
 | `profile` | 型号 | 硬件与专属包说明 |
 |---|---|---|
 | `youhua_pt1500_h10_2p5g` | 友华 Youhua PT1500-H10 (2.5G) | 10G PON + 2.5G 口 + **原生 ARM64 FXS 电话口**（自动并入 `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs` 及中文包） |
 | `youhua_pt1500_h01_2p5g` | 友华 Youhua PT1500-H01 (2.5G) | 10G PON + 2.5G 口，无电话口精简版 |
 | `youhua_pt1570_h10_cu_2p5g` | 友华 Youhua PT1570-H10-CU (2.5G) | 10G PON + 2.5G 口 + **Wi-Fi 6 WFO 硬件加速**（自动并入 `wpad-mbedtls`、`kmod-rtw89-8852ce`、`kmod-rtw89-8192xbe`、`kmod-rtl9617c-wfo`） |
+| `youhua_pt1570_h10_ct_2p5g`（仅 ImmortalWrt） | 友华 Youhua PT1570-H10-CT (2.5G) | 10G PON + 2.5G 口 + **Wi-Fi 6 WFO 硬件加速** + **FXS 电话口**（`DEVICE_PACKAGES` 与 CU 版相同，另含 `RTL9617C_FXS_PACKAGES`）；**仅 ImmortalWrt 源码支持** |
 | `tianyi_tyfza1_2p5g` | 天邑 Tianyi TYFZA1 (2.5G) | 10G PON + 2.5G 口 + **Wi-Fi 6 WFO 硬件加速** + **原生 ARM64 FXS 电话口与 H.248 语音网关**（通用配置启用 `kmod-rtl9617c-fxs`、`rtl9617c-fxs-tools`、`luci-app-rtl9617c-fxs`、`rtl9617c-fxs-h248` 及中文包；与复古 56k 拨号包互斥） |
 | `youhua_pt1570_r10_4ge` | 友华 Youhua PT1570-R10 (4GE) | 10G PON + 4 个千兆网口 + **Wi-Fi 6 WFO 硬件加速**，无电话口 |
 | `tianyi_tyfza1_4ge`（仅 ImmortalWrt） | 天邑 Tianyi TYFZA1 (4GE) | 4GE 版 TYFZA1，Wi-Fi 6 WFO + FXS/H.248；**仅 ImmortalWrt 源码支持** |
 | `tianyi_tyfza1_2p5g_asic`（仅 ImmortalWrt） | 天邑 Tianyi TYFZA1 (2.5G ASIC) | ASIC 版 TYFZA1，Wi-Fi 6 WFO + FXS/H.248；**仅 ImmortalWrt 源码支持** |
 | `tianyi_tyfza1_4ge_asic`（仅 ImmortalWrt） | 天邑 Tianyi TYFZA1 (4GE ASIC) | 4GE ASIC 版 TYFZA1，Wi-Fi 6 WFO + FXS/H.248；**仅 ImmortalWrt 源码支持** |
+| `tianyi_tyfca1_2p5g`（仅 ImmortalWrt） | 天邑 Tianyi TYFCA1 (2.5G) | 10G PON + 2.5G 口 + **Wi-Fi 6 WFO 硬件加速**，无电话口；**仅 ImmortalWrt 源码支持** |
 | `all` | 以上全部机型 | 一次编译所选源码支持的全部 RTL9617C 机型 |
 
-> 注：标注"仅 ImmortalWrt"的 3 个机型只在 `crysister/rtl9617c-immortalwrt` 的设备表里定义；用默认的 `lyq1996/rtl9617c-openwrt` 构建会在参数校验阶段直接报错并提示切换源码。`fork` 源码不做机型限制，请自行确认设备表。
+> 注：标注"仅 ImmortalWrt"的 5 个机型只在 `crysister/rtl9617c-immortalwrt` 的设备表里定义；用默认的 `lyq1996/rtl9617c-openwrt` 构建会在参数校验阶段直接报错并提示切换源码。`fork` 源码不做机型限制，请自行确认设备表。
 
 ---
 

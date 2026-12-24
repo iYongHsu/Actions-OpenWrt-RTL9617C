@@ -29,14 +29,17 @@ echo "=========================================="
 echo "拉取可选插件 (diy-part1.sh - RTL9617C)"
 echo "=========================================="
 
-# 修复 crysister/rtl9617c-immortalwrt 上游 image/Makefile 中的包名拼写错误：
+# 修复旧版 crysister 上游 image/Makefile 中的包名拼写错误：
 # net/conntrack-tools 只产出 conntrack / conntrackd，没有名为 conntrack-tools 的包，
 # 在 PER_DEVICE_ROOTFS=y 下会导致最后 apk 组装 rootfs 报 "conntrack-tools (no such package)"。
-IMG_MK="target/linux/rtl9617c/image/Makefile"
-if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
-  sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
-  echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
-fi
+# ⚠ 上游在 d9d93162b 把 target/linux/rtl9617c 改名为 target/linux/taurus，
+#   这里同时检查两个路径（新上游已无此拼写错误，属防回归兼容）。
+for IMG_MK in target/linux/rtl9617c/image/Makefile target/linux/taurus/image/Makefile; do
+  if [ -f "$IMG_MK" ] && grep -qw 'conntrack-tools' "$IMG_MK"; then
+    sed -i 's/\bconntrack-tools\b/conntrack/g' "$IMG_MK"
+    echo "✅ 已修正 $IMG_MK 中的 conntrack-tools -> conntrack"
+  fi
+done
 
 PKG_DIR="package/custom"
 mkdir -p "$PKG_DIR"

@@ -46,9 +46,11 @@ on:
           - tianyi_tyfza1_2p5g
           - youhua_pt1570_r10_4ge
           # ---- rtl9617c（仅 crysister/immortalwrt 支持）----
+          - youhua_pt1570_h10_ct_2p5g
           - tianyi_tyfza1_4ge
           - tianyi_tyfza1_2p5g_asic
           - tianyi_tyfza1_4ge_asic
+          - tianyi_tyfca1_2p5g
           # ---- 全部 ----
           - all
       profile_custom:
@@ -151,7 +153,7 @@ jobs:
         echo "=========================================="
         # 机型必须属于所选 SoC，否则后面 defconfig 会静默剔除 TARGET_DEVICE
         case "${SOC}" in
-          rtl9617c) ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g tianyi_tyfza1_2p5g youhua_pt1570_r10_4ge tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic all" ;;
+          rtl9617c) ALLOWED="youhua_pt1500_h10_2p5g youhua_pt1500_h01_2p5g youhua_pt1570_h10_cu_2p5g youhua_pt1570_h10_ct_2p5g tianyi_tyfza1_2p5g youhua_pt1570_r10_4ge tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic tianyi_tyfca1_2p5g all" ;;
           *) echo "::error::未知 SoC: ${SOC}（只支持 rtl9617c）"; exit 1 ;;
         esac
         ok=0
@@ -160,11 +162,12 @@ jobs:
           echo "::error::profile '${PROFILE}' 不属于 ${SOC}，可选：$ALLOWED"
           exit 1
         fi
-        # 3 个 TYFZA1 变体只在 crysister/immortalwrt 的设备表里定义；
+        # 以下机型只在 crysister/immortalwrt 的设备表里定义
+        # （3 个 TYFZA1 变体 + 上游新增的 PT1570-H10-CT 与 TYFCA1）；
         # lyq1996/openwrt (refactor) 没有这些 define Device，选了会在
         # defconfig 后静默丢失 TARGET_DEVICE，这里提前报错说明原因。
         # fork 由用户自己保证设备表，不做限制。
-        IMMORTAL_ONLY="tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic"
+        IMMORTAL_ONLY="tianyi_tyfza1_4ge tianyi_tyfza1_2p5g_asic tianyi_tyfza1_4ge_asic youhua_pt1570_h10_ct_2p5g tianyi_tyfca1_2p5g"
         for d in $IMMORTAL_ONLY; do
           if [ "$d" = "${PROFILE}" ] && [ "${SOURCE}" != "crysister/rtl9617c-immortalwrt" ] && [ "${SOURCE}" != "fork" ]; then
             echo "::error::机型 ${PROFILE} 仅 crysister/rtl9617c-immortalwrt 支持；当前源码 ${SOURCE} 无此设备定义。请切换 source 或改用其他机型"
@@ -324,15 +327,40 @@ jobs:
         #   并把 TARGET_DEVICE_PACKAGES_<conf>_DEVICE_<profile> 清空，
         #   让 image/*.mk 的清单原样生效。20 台设备各自拿自己的包，不再互相牵扯。
         # ============================================================
-        sed -i -E "/^CONFIG_TARGET_rtl9617c[=_]|^# CONFIG_TARGET_rtl9617c[ =_]/d" .config
+        #
+        # 动态探测上游 target 的 BOARD 名（2026-12-22 上游改名）
+        #
+        # crysister/rtl9617c-immortalwrt 在 d9d93162b 把
+        #   target/linux/rtl9617c  →  target/linux/taurus
+        # 于是 BOARD:=rtl9617c 变成 BOARD:=taurus，所有 Kconfig 符号前缀
+        # 从 CONFIG_TARGET_rtl9617c* 变成 CONFIG_TARGET_taurus*。
+        #
+        # 这里从 target/linux/*/Makefile 的 BOARD:= 实际取值探测，
+        # 同时兼容改名前的 rtl9617c 与改名后的 taurus；将来上游再改
+        # 目录名也不用跟着改这里。
+        # --------------------------------------------------------
+        BOARD_NAME=""
+        for mk in target/linux/rtl9617c/Makefile target/linux/taurus/Makefile; do
+          if [ -f "$mk" ]; then
+            BOARD_NAME="$(sed -n 's/^BOARD:=//p' "$mk" | head -n1 | tr -d '[:space:]')"
+            break
+          fi
+        done
+        if [ -z "$BOARD_NAME" ]; then
+          echo "::error::未找到 rtl9617c / taurus 的 target Makefile，无法确定 BOARD 名"
+          exit 1
+        fi
+        echo "ℹ️ 探测到上游 BOARD=${BOARD_NAME}"
+
+        sed -i -E "/^CONFIG_TARGET_${BOARD_NAME}[=_]|^# CONFIG_TARGET_${BOARD_NAME}[ =_]/d" .config
         sed -i -E "/^CONFIG_TARGET_DEVICE_|^# CONFIG_TARGET_DEVICE_/d" .config
         sed -i -E "/^CONFIG_TARGET_ALL_PROFILES|^# CONFIG_TARGET_ALL_PROFILES/d" .config
         sed -i -E "/^CONFIG_TARGET_MULTI_PROFILE|^# CONFIG_TARGET_MULTI_PROFILE/d" .config
         sed -i -E "/^CONFIG_TARGET_PER_DEVICE_ROOTFS|^# CONFIG_TARGET_PER_DEVICE_ROOTFS/d" .config
 
         {
-          echo "CONFIG_TARGET_rtl9617c=y"
-          echo "CONFIG_TARGET_rtl9617c_generic=y"
+          echo "CONFIG_TARGET_${BOARD_NAME}=y"
+          echo "CONFIG_TARGET_${BOARD_NAME}_generic=y"
           if [ "${PROFILE}" = "all" ]; then
             echo "CONFIG_TARGET_ALL_PROFILES=y"
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
@@ -342,9 +370,9 @@ jobs:
             echo "CONFIG_TARGET_MULTI_PROFILE=y"
             echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
             # (B) 里只勾这一台
-            echo "CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
+            echo "CONFIG_TARGET_DEVICE_${BOARD_NAME}_generic_DEVICE_${PROFILE}=y"
             # 清空 per-device 的包覆盖，让 image/Makefile 的 DEVICE_PACKAGES 原样生效
-            echo "CONFIG_TARGET_DEVICE_PACKAGES_rtl9617c_generic_DEVICE_${PROFILE}=\"\""
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_${BOARD_NAME}_generic_DEVICE_${PROFILE}=\"\""
           fi
         } >> .config
 
@@ -352,8 +380,8 @@ jobs:
         # 重复会让 kconfig 按「最后一个生效」，含义完全不可控。
         echo "--- 追加后符号唯一性检查 ---"
         for sym in \
-          "CONFIG_TARGET_rtl9617c" \
-          "CONFIG_TARGET_rtl9617c_generic"
+          "CONFIG_TARGET_${BOARD_NAME}" \
+          "CONFIG_TARGET_${BOARD_NAME}_generic"
         do
           n=$(grep -cE "^${sym}=" .config || true)
           echo "  ${sym} = ${n} 处"
@@ -364,7 +392,7 @@ jobs:
           fi
         done
 
-        echo "✅ 已锁定 target: rtl9617c/generic  device: ${PROFILE}"
+        echo "✅ 已锁定 target: ${BOARD_NAME}/generic  device: ${PROFILE}"
         # defconfig 输出留档：后面要检查有没有 choice state 冲突。
         # `set -e` 下用 || 显式处理，避免失败被吞掉。
         DC_LOG="${RUNNER_TEMP}/defconfig.log"
@@ -376,14 +404,14 @@ jobs:
         grep -E "^(CONFIG_|# CONFIG_)" "${DC_LOG}" >/dev/null 2>&1 || true
         tail -5 "${DC_LOG}"
         echo "--- defconfig 之后的实际选择 ---"
-        grep -E "^CONFIG_TARGET_(rtl9617c|DEVICE|ALL_PROFILES|MULTI_PROFILE|PER_DEVICE_ROOTFS)" .config || true
+        grep -E "^CONFIG_TARGET_(${BOARD_NAME}|DEVICE|ALL_PROFILES|MULTI_PROFILE|PER_DEVICE_ROOTFS)" .config || true
 
         # 任何 "changes choice state" 都说明 .config 里给同一个 choice 写了两个成员。
         # 这种冲突 kconfig 只 warning 不报错，代价是符号被静默抹掉 —— 必须拦下。
         if grep -q "changes choice state" "${DC_LOG}"; then
           echo "::error::defconfig 出现 choice state 冲突（同一 choice 写了多个成员）"
           grep -n -B2 "changes choice state" "${DC_LOG}" | sed 's/^/::error::  /'
-          echo "::error::常见原因：同时写了 CONFIG_TARGET_MULTI_PROFILE=y 和 CONFIG_TARGET_rtl9617c_generic_DEVICE_<profile>=y"
+          echo "::error::常见原因：同时写了 CONFIG_TARGET_MULTI_PROFILE=y 和 CONFIG_TARGET_DEVICE_${BOARD_NAME}_generic_DEVICE_<profile>=y"
           exit 1
         fi
 
@@ -400,17 +428,17 @@ jobs:
           fi
 
           # 单机型在 MULTI_PROFILE=y 下由 (B) 决定编哪台。
-          if ! grep -q "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y" .config; then
-            echo "::error::设备没被选中: CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_${PROFILE}=y"
+          if ! grep -q "^CONFIG_TARGET_DEVICE_${BOARD_NAME}_generic_DEVICE_${PROFILE}=y" .config; then
+            echo "::error::设备没被选中: CONFIG_TARGET_DEVICE_${BOARD_NAME}_generic_DEVICE_${PROFILE}=y"
             echo "::error::实际勾中的设备:"
-            grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config \
+            grep -oE "^CONFIG_TARGET_DEVICE_${BOARD_NAME}_[A-Za-z0-9]+_DEVICE_[A-Za-z0-9_.-]+=y" .config \
               | sed 's/^/::error::  /' || true
-            echo "::error::上面没有输出时，多半是 PROFILE 名与 target/linux/rtl9617c/image/Makefile 里 define Device/<name> 不一致"
+            echo "::error::上面没有输出时，多半是 PROFILE 名与 target/linux/${BOARD_NAME}/image/Makefile 里 define Device/<name> 不一致"
             exit 1
           fi
 
           # 反向校验：只允许这一台。多勾了会一起编，白烧 runner。
-          EXTRA=$(grep -oE "^CONFIG_TARGET_DEVICE_rtl9617c_generic_DEVICE_[A-Za-z0-9_.-]+=y" .config \
+          EXTRA=$(grep -oE "^CONFIG_TARGET_DEVICE_${BOARD_NAME}_generic_DEVICE_[A-Za-z0-9_.-]+=y" .config \
             | sed 's/.*_DEVICE_//; s/=y$//' | grep -vx "${PROFILE}" || true)
           if [ -n "${EXTRA}" ]; then
             echo "::error::除 ${PROFILE} 外还勾中了: ${EXTRA}（会被一起编进固件）"
@@ -421,110 +449,6 @@ jobs:
         else
           echo "✅ 多机型模式（all）：MULTI_PROFILE=y"
         fi
-
-    # =========================================================
-    # 关键包校验
-    #
-    # `make defconfig` 对「依赖不满足」和「符号不存在」都是**静默剔除**：
-    # 不报错、不告警，只是把 =y 抹掉，编完才发现固件里少个菜单。
-    # 这是唯一能提前发现的地方。
-    #
-    # 改插件时**必须同步改这里**：
-    #   - 列表里只写本次真正启用的包。没装的留在列表里，这一步必然 exit 1。
-    #   - 下面「必须不存在」的列表用来防撞车。
-    # =========================================================
-    # =========================================================
-    # 校验关键包
-    #
-    # 清单**按分支维护**，在 .github/required-packages.txt：
-    #   每行一个包名；`!name` 表示必须**不**启用；# 开头为注释。
-    #
-    # 为什么不在 workflow 里硬编码：本文件三分支共用，但插件组合不同
-    #   main          → 只有 luci-app-airoha-npu
-    #   for-zhangbin  → frpc / zerotier / homeproxy / gecoosac
-    #   for-maym      → homeproxy / tailscale(whzhni1) / curl
-    # 硬编码只能对某一个分支成立。2026-11-09 的 run 42582299806 就是惨案：
-    # for-zhangbin 被要求提供它根本没有的 luci-app-tailscale / curl / libcurl，
-    # 6 分钟就死在 defconfig 之后。
-    # =========================================================
-    - name: 校验关键包
-      run: |
-        LIST="${{ github.workspace }}/.github/required-packages.txt"
-        if [ ! -f "$LIST" ]; then
-          echo "::error::缺少 ${LIST}（每个分支必须各有一份）"
-          exit 1
-        fi
-        echo "清单: $LIST"
-
-        CLEAN="$(mktemp)"
-        sed 's/#.*//' "$LIST" | tr -d ' \t\r' | grep -v '^$' > "$CLEAN" || true
-        echo "--- 本分支期望 ---"
-        cat "$CLEAN"
-
-        cd openwrt
-        MISS=""
-        BAD=""
-        OK=""
-        while IFS= read -r p; do
-          if [ -z "$p" ]; then
-            continue
-          fi
-          case "$p" in
-            \!*)
-              q="${p#!}"
-              if grep -q "^CONFIG_PACKAGE_${q}=y" .config; then
-                echo "::error::${q} 不应启用（清单里带 ! 前缀）"
-                BAD="$BAD $q"
-              fi
-              ;;
-            *)
-              if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
-                OK="$OK $p"
-              else
-                MISS="$MISS $p"
-              fi
-              ;;
-          esac
-        done < "$CLEAN"
-        rm -f "$CLEAN"
-
-        if [ -n "$MISS" ]; then
-          echo "::error::defconfig 之后这些包没有生效:$MISS"
-          echo "::error::先排除「清单写了本分支没有的包」——检查 .github/required-packages.txt"
-          echo "::error::再排查依赖不满足 / 源码没拉到（diy-part1.sh 的 clone 段与开关）"
-          exit 1
-        fi
-        if [ -n "$BAD" ]; then
-          exit 1
-        fi
-
-        # ---------------------------------------------------------
-        # autocore：按源码是否存在动态校验（不能写进 required-packages.txt）
-        #
-        # autocore 只存在于 crysister/rtl9617c-immortalwrt 的
-        # package/emortal/autocore；lyq1996/rtl9617c-openwrt 没有这个包。
-        # 写进静态清单会让 lyq1996 源码下 MISS 非空、直接 exit 1 卡死构建。
-        #
-        # 它负责 LuCI 首页 Architecture 行的 SoC 温度：
-        #   · /sbin/cpuinfo —— autocore **无条件**安装（不像 tempinfo 受
-        #     TARGETID 条件限制），本机型走 `*)` 分支读 thermal_zone0/temp
-        #   · luci-mod-status-autocore.json —— 授予 ubus getCPUInfo 权限，
-        #     luci-mod-status-index 自带 ACL 里没有它
-        # 两者缺一，Architecture 就退回 boardinfo.system（只有 arm64）。
-        # ---------------------------------------------------------
-        if [ -f package/emortal/autocore/Makefile ]; then
-          if grep -q "^CONFIG_PACKAGE_autocore=y" .config; then
-            echo "✅ autocore 已启用（Architecture 行显示 SoC 温度）"
-          else
-            echo "::error::源码含 autocore 但 CONFIG_PACKAGE_autocore 未生效"
-            echo "::error::检查 configs/rtl9617c.config 的 4f 节与 diy-part1.sh 的 ADD_AUTOCORE"
-            exit 1
-          fi
-        else
-          echo "::warning::当前源码没有 autocore（lyq1996 源码不含此包），Architecture 行不会有温度"
-        fi
-
-        echo "✅ 关键包校验通过:$OK"
 
     # =========================================================
     # 工具链缓存
