@@ -687,6 +687,73 @@ jobs:
         #   → 这一步把它删残 → sing-box 1.14.3 编译失败。
         find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
 
+    # ---------------------------------------------------------
+    # 预拉 cargo crates（修复 shadowsocks-rust 离线编译缺 aes）
+    #
+    # 上游 crysister/rtl9617c-immortalwrt 的 include/rust-package.mk 里
+    # 硬编码了 CARGO_PKG_ARGS = --offline，且要求 Rust 包自带
+    # vendor/ + .cargo/config.toml；而 passwall 的 shadowsocks-rust
+    # 用的是官方源码 tarball，**没有 vendor 目录**，于是编译时
+    # cargo install --offline 只能从 CARGO_HOME 的 registry 缓存找依赖。
+    #
+    # make download 只下载 OpenWrt 源码 tar，不下载 cargo crates，
+    # 所以 dl/ 缓存一旦 miss 或过时（restore-keys: dl- 前缀兜底捞到旧缓存），
+    # 就会报：
+    #     error: no matching package named `aes` found
+    #     location searched: crates.io index
+    #     required by package `shadowsocks v1.25.0`
+    #
+    # 这里在编译前用 `cargo fetch --locked` 把 Cargo.lock 里的 crates
+    # 预拉到编译实际使用的 CARGO_HOME（staging_dir/hostpkg/cargo，
+    # 见 include/rust-values.mk），确保 --offline 能全部命中。
+    # 若加上了 dl 缓存，这些 crates 也会随 dl/ 一起被缓存下来。
+    # ---------------------------------------------------------
+    - name: Prefetch cargo crates
+      run: |
+        cd openwrt
+        # 与 include/rust-values.mk 的 CARGO_HOME:=$(STAGING_DIR_HOSTPKG)/cargo 保持一致；
+        # 编译日志里实测就是 /workdir/openwrt/staging_dir/hostpkg/cargo。
+        CARGO_HOME="$PWD/staging_dir/hostpkg/cargo"
+        DL_CARGO="$PWD/dl/cargo"
+        mkdir -p "$CARGO_HOME"
+        # dl 缓存命中时先用 dl/cargo 回填编译路径，省掉一次联网 fetch
+        if [ -d "$DL_CARGO/registry" ]; then
+          cp -a "$DL_CARGO/." "$CARGO_HOME/"
+          echo "ℹ️ 已从 dl/cargo 回填 cargo crates"
+        fi
+        echo "CARGO_HOME=$CARGO_HOME"
+
+        # make download 只把 tar 放到 dl/，此时 build_dir 里通常还没有解包目录；
+        # 直接从 dl/shadowsocks-rust-*.tar.gz 解出到临时目录，用其中的 Cargo.lock。
+        SSR_TAR="$(find dl -maxdepth 1 -type f -name 'shadowsocks-rust-*.tar.gz' 2>/dev/null | head -n1)"
+        if [ -z "$SSR_TAR" ]; then
+          echo "::warning::未找到 dl/shadowsocks-rust-*.tar.gz，跳过 cargo fetch"
+          exit 0
+        fi
+
+        TMP_SRC="$(mktemp -d)"
+        tar -xzf "$SSR_TAR" -C "$TMP_SRC" --strip-components=1
+        if [ ! -f "$TMP_SRC/Cargo.lock" ]; then
+          echo "::warning::$SSR_TAR 中无 Cargo.lock，跳过 cargo fetch"
+          rm -rf "$TMP_SRC"
+          exit 0
+        fi
+
+        echo "--- 预拉 cargo crates（$SSR_TAR, --locked）---"
+        if ! CARGO_HOME="$CARGO_HOME" cargo fetch --locked --manifest-path "$TMP_SRC/Cargo.toml"; then
+          rm -rf "$TMP_SRC"
+          echo "::error::cargo fetch 失败，后续 shadowsocks-rust 离线编译会缺 crates"
+          exit 1
+        fi
+        rm -rf "$TMP_SRC"
+
+        # 把 crates 同步一份到 dl/cargo：dl/ 是 Actions 缓存路径，
+        # 下次命中 dl 缓存时就有现成的 crates，无需每次重新联网 fetch。
+        mkdir -p "$DL_CARGO"
+        cp -a "$CARGO_HOME/." "$DL_CARGO/"
+
+        echo "✅ cargo crates 预拉完成（$CARGO_HOME + $DL_CARGO）"
+
     - name: Compile the firmware
       id: compile
       run: |
